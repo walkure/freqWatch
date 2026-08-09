@@ -101,6 +101,10 @@ func initDumper(defaultSize int, keyName string) *databin.DataBin {
 		}
 	}
 
+	if size <= 0 {
+		log.Fatalf("%s must be positive, but got %d\n", keyName, size)
+	}
+
 	log.Printf("DataBin(%s) size:%d\n", keyName, size)
 
 	return databin.NewDataBin(size)
