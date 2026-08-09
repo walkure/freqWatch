@@ -111,9 +111,6 @@ func (h *notificatorHandler) wsTransmitter(ws *websocket.Conn, updateMessage cha
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		delete(h.clients, ws)
-
-		//should close channel after removes from  clients list.
-		close(updateMessage)
 	}()
 }
 
