@@ -1,8 +1,11 @@
 package httpsv
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
@@ -11,16 +14,36 @@ import (
 	"github.com/walkure/freqWatch/mqttrecv"
 )
 
-func StartHttpServer() {
-	// 60(seconds) * 10(minutes)
-	dumpBuffer := initDumper(60*10, "DUMP_BUFFER")
+// Config holds fully-resolved server configuration (no environment-variable
+// reading — that happens in configFromEnv). DumpBin/MetricBin are taken
+// pre-built (via initDumper, which validates buffer sizes) rather than as
+// raw sizes, so that validation stays in one place.
+type Config struct {
+	// Listener is a "host:port" address, e.g. "127.0.0.1:0" for an
+	// ephemeral port in tests.
+	Listener    string
+	MetricsPath string
+	DumpBin     *databin.DataBin
+	MetricBin   *databin.DataBin
+	MQTT        mqttrecv.Config
+}
 
+// Server wires an MQTT subscriber to the /dump, /metrics, and /ws HTTP
+// handlers on its own ServeMux (never the global http.DefaultServeMux, so
+// multiple Servers can coexist in one process — notably in tests).
+type Server struct {
+	httpServer *http.Server
+	listener   net.Listener
+	sub        *mqttrecv.Subscriber
+}
+
+// NewServer builds the handlers, starts the MQTT subscriber, and binds
+// cfg.Listener. It does not start serving HTTP — call Serve (blocking) or
+// `go srv.Serve()` followed by Close for graceful shutdown.
+func NewServer(cfg Config) (*Server, error) {
 	notifier := NewNotificationHandler()
-	dumper := NewDumperHandler(dumpBuffer)
-
-	// 30(seconds)
-	metricBuffer := initDumper(30, "METRIC_BUFFER")
-	openmetrics := NewOpenMetricsHandler(metricBuffer)
+	dumper := NewDumperHandler(cfg.DumpBin)
+	openmetrics := NewOpenMetricsHandler(cfg.MetricBin)
 
 	callback := func(place string, datum *databin.FreqDatum) {
 		dumper.Update(place, datum)
@@ -30,11 +53,69 @@ func StartHttpServer() {
 		//log.Printf("place:%s freq:%f ts:%+v\n", place, datum.Freq, datum.Epoch)
 	}
 
-	sub, err := startMqttSubscriber(callback)
-	if err != nil {
-		log.Fatalf("failed to start MQTT subscriber: %v\n", err)
+	sub := mqttrecv.NewSubscriber(cfg.MQTT, callback)
+	if err := sub.Start(); err != nil {
+		return nil, fmt.Errorf("failed to start MQTT subscriber: %w", err)
 	}
-	defer sub.Disconnect()
+
+	mux := http.NewServeMux()
+	mux.Handle(cfg.MetricsPath, openmetrics)
+	mux.Handle("/dump", dumper)
+	mux.Handle("/ws", notifier)
+
+	ln, err := net.Listen("tcp", cfg.Listener)
+	if err != nil {
+		sub.Disconnect()
+		return nil, fmt.Errorf("failed to listen on %q: %w", cfg.Listener, err)
+	}
+
+	return &Server{
+		httpServer: &http.Server{Handler: mux},
+		listener:   ln,
+		sub:        sub,
+	}, nil
+}
+
+// Addr returns the actual bound address, e.g. useful to read back the port
+// when Config.Listener used ":0".
+func (s *Server) Addr() string {
+	return s.listener.Addr().String()
+}
+
+// Serve blocks, serving HTTP on the bound listener until Close is called.
+func (s *Server) Serve() error {
+	return s.httpServer.Serve(s.listener)
+}
+
+// Close disconnects the MQTT subscriber and gracefully shuts down the HTTP
+// server.
+func (s *Server) Close(ctx context.Context) error {
+	s.sub.Disconnect()
+	return s.httpServer.Shutdown(ctx)
+}
+
+// StartHttpServer reads configuration from environment variables and runs
+// the server, blocking forever. It exits the process (log.Fatal/Fatalf) on
+// misconfiguration or an unexpected server error.
+func StartHttpServer() {
+	cfg := configFromEnv()
+
+	srv, err := NewServer(cfg)
+	if err != nil {
+		log.Fatalf("failed to start server: %v\n", err)
+	}
+
+	log.Printf("Start listening at %s\n", srv.Addr())
+	if err := srv.Serve(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatalf("http server error: %v\n", err)
+	}
+}
+
+func configFromEnv() Config {
+	// 60(seconds) * 10(minutes)
+	dumpBin := initDumper(60*10, "DUMP_BUFFER")
+	// 30(seconds)
+	metricBin := initDumper(30, "METRIC_BUFFER")
 
 	metricsPath := os.Getenv("METRICS_PATH")
 	if metricsPath == "" {
@@ -43,22 +124,21 @@ func StartHttpServer() {
 		log.Printf("metrics at %s\n", metricsPath)
 	}
 
-	http.Handle(metricsPath, openmetrics)
-	http.Handle("/dump", dumper)
-	http.Handle("/ws", notifier)
-
-	listener := getListener("", 8080)
-	log.Printf("Start listening at %s\n", listener)
-	http.ListenAndServe(listener, nil)
+	return Config{
+		Listener:    getListener("", 8080),
+		MetricsPath: metricsPath,
+		DumpBin:     dumpBin,
+		MetricBin:   metricBin,
+		MQTT:        mqttConfigFromEnv(),
+	}
 }
 
-// startMqttSubscriber connects to the broker configured via MQTT_* environment
-// variables and subscribes to the freq_recv MQTT contract's topic (see the
-// "freq_recv MQTT契約" project memory: topic "power/freq/<place>", JSON
-// payload {"t":epoch,"f":freq}, QoS1/retain on the publisher side). The
-// broker is only reachable through a WireGuard tunnel that must already be
-// established on the host running this process.
-func startMqttSubscriber(callback mqttrecv.ReceiveCallback) (*mqttrecv.Subscriber, error) {
+// mqttConfigFromEnv builds an mqttrecv.Config from the MQTT_* environment
+// variables (see the "freq_recv MQTT契約" project memory: topic
+// "power/freq/<place>", JSON payload {"t":epoch,"f":freq}, QoS1/retain on
+// the publisher side). The broker is only reachable through a WireGuard
+// tunnel that must already be established on the host running this process.
+func mqttConfigFromEnv() mqttrecv.Config {
 	broker := os.Getenv("MQTT_BROKER")
 	if broker == "" {
 		log.Fatal("MQTT_BROKER is mandatory envrions.")
@@ -84,11 +164,7 @@ func startMqttSubscriber(callback mqttrecv.ReceiveCallback) (*mqttrecv.Subscribe
 
 	log.Printf("MQTT: connecting to %s as %s, topic prefix %s\n", cfg.Broker, cfg.ClientID, cfg.TopicPrefix)
 
-	sub := mqttrecv.NewSubscriber(cfg, callback)
-	if err := sub.Start(); err != nil {
-		return nil, err
-	}
-	return sub, nil
+	return cfg
 }
 
 func initDumper(defaultSize int, keyName string) *databin.DataBin {
