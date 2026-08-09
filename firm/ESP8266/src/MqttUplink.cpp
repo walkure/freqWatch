@@ -41,7 +41,7 @@ void loadRuntimeConfig() {
   mqttUsernameStr = FPSTR(mqttUsername);
   mqttPasswordStr = FPSTR(mqttPassword);
 
-  mqttClientIdStr = String(F("freq-")) + FPSTR(place);
+  mqttClientIdStr = String(F("freq-esp8266-")) + FPSTR(place);
   mqttTopicStr = String(F("power/freq/")) + FPSTR(place);
 }
 
