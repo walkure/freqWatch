@@ -1,13 +1,23 @@
 #!/usr/bin/python3
 
 # apt install python3-aiohttp python3-serial-asyncio
-import asyncio,serial_asyncio,aiohttp
-import hashlib,logging,time
+# pip install aiomqtt   (Debianパッケージが無いのでpipで入れる)
+import asyncio,serial_asyncio,aiohttp,aiomqtt
+import json,logging,time
 
-shareKey = '_SHARE_KEY_'
-target = 'http://example.com/do'
 place = 'tokyo'
 ttyDev = '/dev/ttyAMA0'
+
+# power/freq/<place> にQoS1・retain=trueでpublishする。
+# topic/payload/QoSの契約はESP8266側実装(firm/ESP8266/src/MqttUplink.cpp)と共通。
+mqttBrokerHost = 'example.com'  # ブローカーのWireGuardトンネルIP。トンネル自体はホスト側で確立済みである前提
+mqttBrokerPort = 1883
+mqttUsername = None
+mqttPassword = None
+# ESP8266側は "freq-"+place をclientIdに使うため、同一placeでもセッション衝突しないよう別プレフィックスにする
+mqttClientId = 'freq-avr-' + place
+mqttTopic = 'power/freq/' + place
+mqttReconnectInterval = 5  # sec
 
 ambientWriteKey = 'HOGEHOGE'
 ambientChannelId = 114514
@@ -37,33 +47,17 @@ class ACFreqWatcher(asyncio.Protocol):
         logging.debug("data received :%s",freqs)
 
         self.__queue.put_nowait({
-                'place':place,
-                'freq': float(freqs[1]) / 10000.
+                # 'ts'はpublish時刻ではなく本来の観測時刻(切断中に溜めた分もこの規約を維持)
+                'freq': float(freqs[1]) / 10000.,
+                'ts': int(time.time()),
             })
 
     def get_queue(self):
         return self.__queue
 
 class ACFreqSender:
-    __metric_timeout = aiohttp.ClientTimeout(total=0.65)
     __ambient_timeout = aiohttp.ClientTimeout(total=10)
     __last_ambient_sent = 0
-
-    async def __send_metric_async(self,session:aiohttp.ClientSession,place:str,freq:float) -> bool:
-        body = place + str(freq) + shareKey
-        sign = hashlib.md5(body.encode('us-ascii')).hexdigest()
-
-        # args must be int or str
-        args = {'place':place,'freq':str(freq),'sign':sign}
-        
-        try:
-            async with session.get(target,params=args,timeout=self.__metric_timeout) as res:
-                res.raise_for_status()
-                logging.debug("sent data to %s :%s",target,args)
-                return True
-        except Exception as e:
-                logging.warning("HTTP Error:%s",repr(e))
-                return False
 
     async def __send_ambient_async(self,session:aiohttp.ClientSession,freq:float) -> bool:
         now = int(time.time())
@@ -81,21 +75,41 @@ class ACFreqSender:
             async with session.post('http://ambidata.io/api/v2/channels/{}/dataarray'.format(ambientChannelId),
                 json=obj,timeout=self.__ambient_timeout) as res:
                 res.raise_for_status()
-                logging.debug("sent ambient to %s :%s",target,obj)
+                logging.debug("sent ambient :%s",obj)
                 return True
         except Exception as e:
                 logging.warning("HTTP(Ambient) Error:%s",repr(e))
                 return False
-    
 
     async def send_metric_from_queue_async(self,queue:asyncio.Queue) -> None:
+        mqttClient = aiomqtt.Client(
+            hostname=mqttBrokerHost,
+            port=mqttBrokerPort,
+            identifier=mqttClientId,
+            username=mqttUsername,
+            password=mqttPassword,
+            clean_session=False,
+        )
+
+        # 発行に成功するまで先頭のサンプルを保持し、再接続後も同じ値を再送する(取りこぼし防止)
+        pending = None
         async with aiohttp.ClientSession() as session:
             while True:
-                it = await queue.get()
-                # fire and forget
-                asyncio.create_task(self.__send_metric_async(session,it['place'],it['freq']))
-                asyncio.create_task(self.__send_ambient_async(session,it['freq']))
-                queue.task_done()
+                try:
+                    async with mqttClient:
+                        logging.info("MQTT connected as %s",mqttClientId)
+                        while True:
+                            if pending is None:
+                                pending = await queue.get()
+                                # Ambientはベストエフォートなので、MQTT発行の成否とは切り離してfire-and-forget
+                                asyncio.create_task(self.__send_ambient_async(session,pending['freq']))
+                            payload = json.dumps({'t': pending['ts'], 'f': pending['freq']})
+                            await mqttClient.publish(mqttTopic,payload,qos=1,retain=True)
+                            queue.task_done()
+                            pending = None
+                except aiomqtt.MqttError as e:
+                    logging.warning("MQTT Error:%s, reconnecting in %ds",repr(e),mqttReconnectInterval)
+                    await asyncio.sleep(mqttReconnectInterval)
 
 def main():
     loop = asyncio.get_event_loop()
