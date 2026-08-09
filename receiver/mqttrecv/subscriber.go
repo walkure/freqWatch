@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"time"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 	"github.com/walkure/freqWatch/databin"
@@ -15,6 +16,13 @@ type ReceiveCallback func(place string, datum *databin.FreqDatum)
 const (
 	ceilFreq  = 60 + 5
 	floorFreq = 50 - 5
+
+	// connectRetryInterval mirrors the AVR-side Python publisher's
+	// mqttReconnectInterval so recovery behaviour is consistent across
+	// the freq_recv MQTT clients.
+	connectRetryInterval = 5 * time.Second
+
+	subscribeRetryInterval = 5 * time.Second
 )
 
 // Config holds the MQTT broker connection details.
@@ -47,36 +55,59 @@ func NewSubscriber(cfg Config, callback ReceiveCallback) *Subscriber {
 }
 
 // Start connects to the broker and subscribes to cfg.TopicPrefix+"#" at QoS 1.
-// The client auto-reconnects and re-subscribes on connection loss.
+// The client retries the initial connection and auto-reconnects/re-subscribes
+// on later connection loss, so Start does not wait for the connection to
+// succeed before returning — the broker (reachable only via WireGuard) may
+// not be up yet when this process starts, and that must not block the HTTP
+// endpoints (/dump, /metrics, /ws) from serving.
 func (s *Subscriber) Start() error {
 	opts := mqtt.NewClientOptions().
 		AddBroker(s.cfg.Broker).
 		SetClientID(s.cfg.ClientID).
 		SetCleanSession(false).
 		SetAutoReconnect(true).
+		SetConnectRetry(true).
+		SetConnectRetryInterval(connectRetryInterval).
 		SetOnConnectHandler(s.onConnect).
 		SetConnectionLostHandler(func(_ mqtt.Client, err error) {
-			log.Printf("MQTT: connection lost: %v", err)
+			log.Printf("MQTT: connection lost: %v\n", err)
 		})
 
 	if s.cfg.Username != "" {
 		opts.SetUsername(s.cfg.Username)
 		opts.SetPassword(s.cfg.Password)
+	} else if s.cfg.Password != "" {
+		// MQTT (3.1.1) has no username-less password auth; the client library
+		// silently drops the password in this case, so warn instead of
+		// pretending MQTT_PASSWORD had any effect.
+		log.Println("MQTT: MQTT_PASSWORD is set without MQTT_USERNAME; password will be ignored")
 	}
 
 	s.client = mqtt.NewClient(opts)
-
-	token := s.client.Connect()
-	token.Wait()
-	return token.Error()
+	s.client.Connect()
+	return nil
 }
 
+// onConnect is invoked by the client on its own goroutine for every
+// (re)connect, so it is safe to block here while retrying the subscribe.
 func (s *Subscriber) onConnect(c mqtt.Client) {
 	topic := s.cfg.TopicPrefix + "#"
 	log.Printf("MQTT: connected as %s, subscribing %s\n", s.cfg.ClientID, topic)
 
-	if token := c.Subscribe(topic, 1, s.onMessage); token.Wait() && token.Error() != nil {
-		log.Printf("MQTT: subscribe error: %v", token.Error())
+	for {
+		token := c.Subscribe(topic, 1, s.onMessage)
+		token.Wait()
+		if err := token.Error(); err != nil {
+			log.Printf("MQTT: subscribe error: %v, retrying in %s\n", err, subscribeRetryInterval)
+		} else {
+			return
+		}
+
+		if !c.IsConnectionOpen() {
+			// Connection dropped; a future reconnect re-invokes onConnect.
+			return
+		}
+		time.Sleep(subscribeRetryInterval)
 	}
 }
 
