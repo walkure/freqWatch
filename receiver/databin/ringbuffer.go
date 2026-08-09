@@ -23,14 +23,15 @@ func NewDataRingBuffer(length int) *DataRingBuffer {
 }
 
 func (f *DataRingBuffer) Init(length int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
 	if length < 0 {
 		if f.data == nil {
 			panic("RingBuffer broken")
 		}
 		length = len(f.data)
 	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
 
 	f.data = make([]*FreqDatum, length)
 	f.head = -1 * length
@@ -62,15 +63,17 @@ func (f *DataRingBuffer) PeekFromNewer(peeker func(d *FreqDatum) bool) bool {
 }
 
 func (f *DataRingBuffer) peekAll(startFromOlder bool, peeker func(d *FreqDatum) bool) bool {
-	if f.tail < 0 {
-		return false
-	}
-
-	cbArgs := make([]*FreqDatum, 0, len(f.data))
+	var cbArgs []*FreqDatum
 
 	func() {
 		f.mu.RLock()
 		defer f.mu.RUnlock()
+
+		if f.tail < 0 {
+			return
+		}
+
+		cbArgs = make([]*FreqDatum, 0, len(f.data))
 
 		head := f.head
 		if head < 0 {
@@ -88,6 +91,10 @@ func (f *DataRingBuffer) peekAll(startFromOlder bool, peeker func(d *FreqDatum) 
 			}
 		}
 	}()
+
+	if cbArgs == nil {
+		return false
+	}
 
 	if startFromOlder {
 		sort.Slice(cbArgs, func(i, j int) bool {
