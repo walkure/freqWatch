@@ -79,7 +79,6 @@ func (h *dumperHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *dumperHandler) Update(place string, datum *databin.FreqDatum) {
-	dbr := h.db.GetRingBuffer(place)
-	dbr.PushBack(datum)
+	h.db.Push(place, datum)
 	h.InvalidateJsonCache(place)
 }

@@ -26,6 +26,21 @@ func (db *DataBin) GetRingBuffer(place string) *DataRingBuffer {
 	return drb
 }
 
+// Push gets-or-creates the ring buffer for place and appends datum to it
+// atomically, so LookupRingBuffer/ListRingBuffer callers never observe a
+// place that was just registered but not yet populated.
+func (db *DataBin) Push(place string, datum *FreqDatum) {
+	db.dbMux.Lock()
+	defer db.dbMux.Unlock()
+
+	drb, ok := db.alldata[place]
+	if !ok {
+		drb = NewDataRingBuffer(db.size)
+		db.alldata[place] = drb
+	}
+	drb.PushBack(datum)
+}
+
 func (db *DataBin) LookupRingBuffer(place string) *DataRingBuffer {
 	db.dbMux.RLock()
 	defer db.dbMux.RUnlock()

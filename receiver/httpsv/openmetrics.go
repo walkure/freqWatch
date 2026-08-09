@@ -96,6 +96,5 @@ func getMode(r *http.Request) string {
 func (h *openmetriucsHandler) Update(place string, datum *databin.FreqDatum) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	db := h.db.GetRingBuffer(place)
-	db.PushBack(datum)
+	h.db.Push(place, datum)
 }
