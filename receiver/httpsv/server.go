@@ -8,14 +8,10 @@ import (
 	"strconv"
 
 	"github.com/walkure/freqWatch/databin"
+	"github.com/walkure/freqWatch/mqttrecv"
 )
 
 func StartHttpServer() {
-	shareKey := os.Getenv("SHARE_KEY")
-	if shareKey == "" {
-		log.Fatal("SHARE_KEY is mandatory envrions.")
-	}
-
 	// 60(seconds) * 10(minutes)
 	dumpBuffer := initDumper(60*10, "DUMP_BUFFER")
 
@@ -26,23 +22,19 @@ func StartHttpServer() {
 	metricBuffer := initDumper(30, "METRIC_BUFFER")
 	openmetrics := NewOpenMetricsHandler(metricBuffer)
 
-	receiver := &receiverHandler{
-		Callback: func(place string, datum *databin.FreqDatum) {
-			dumper.Update(place, datum)
-			notifier.Notify(place, datum)
-			openmetrics.Update(place, datum)
+	callback := func(place string, datum *databin.FreqDatum) {
+		dumper.Update(place, datum)
+		notifier.Notify(place, datum)
+		openmetrics.Update(place, datum)
 
-			//log.Printf("place:%s freq:%f ts:%+v\n", place, datum.Freq, datum.Epoch)
-		},
-		ShareKey: shareKey,
+		//log.Printf("place:%s freq:%f ts:%+v\n", place, datum.Freq, datum.Epoch)
 	}
 
-	recvPath := os.Getenv("RECV_PATH")
-	if recvPath == "" {
-		recvPath = "/frecv"
-	} else {
-		log.Printf("receive at %s\n", recvPath)
+	sub, err := startMqttSubscriber(callback)
+	if err != nil {
+		log.Fatalf("failed to start MQTT subscriber: %v\n", err)
 	}
+	defer sub.Disconnect()
 
 	metricsPath := os.Getenv("METRICS_PATH")
 	if metricsPath == "" {
@@ -51,7 +43,6 @@ func StartHttpServer() {
 		log.Printf("metrics at %s\n", metricsPath)
 	}
 
-	http.Handle(recvPath, receiver)
 	http.Handle(metricsPath, openmetrics)
 	http.Handle("/dump", dumper)
 	http.Handle("/ws", notifier)
@@ -59,6 +50,45 @@ func StartHttpServer() {
 	listener := getListener("", 8080)
 	log.Printf("Start listening at %s\n", listener)
 	http.ListenAndServe(listener, nil)
+}
+
+// startMqttSubscriber connects to the broker configured via MQTT_* environment
+// variables and subscribes to the freq_recv MQTT contract's topic (see the
+// "freq_recv MQTT契約" project memory: topic "power/freq/<place>", JSON
+// payload {"t":epoch,"f":freq}, QoS1/retain on the publisher side). The
+// broker is only reachable through a WireGuard tunnel that must already be
+// established on the host running this process.
+func startMqttSubscriber(callback mqttrecv.ReceiveCallback) (*mqttrecv.Subscriber, error) {
+	broker := os.Getenv("MQTT_BROKER")
+	if broker == "" {
+		log.Fatal("MQTT_BROKER is mandatory envrions.")
+	}
+
+	clientID := os.Getenv("MQTT_CLIENT_ID")
+	if clientID == "" {
+		clientID = "freq-go-receiver"
+	}
+
+	topicPrefix := os.Getenv("MQTT_TOPIC_PREFIX")
+	if topicPrefix == "" {
+		topicPrefix = "power/freq/"
+	}
+
+	cfg := mqttrecv.Config{
+		Broker:      broker,
+		ClientID:    clientID,
+		Username:    os.Getenv("MQTT_USERNAME"),
+		Password:    os.Getenv("MQTT_PASSWORD"),
+		TopicPrefix: topicPrefix,
+	}
+
+	log.Printf("MQTT: connecting to %s as %s, topic prefix %s\n", cfg.Broker, cfg.ClientID, cfg.TopicPrefix)
+
+	sub := mqttrecv.NewSubscriber(cfg, callback)
+	if err := sub.Start(); err != nil {
+		return nil, err
+	}
+	return sub, nil
 }
 
 func initDumper(defaultSize int, keyName string) *databin.DataBin {

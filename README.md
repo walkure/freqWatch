@@ -12,11 +12,15 @@ receiverディレクトリに移動して ``` go build ```
 
 - PORT: HTTPを受けるポート (default=`8080`)
 - LISTEN: HTTPを受けるホストアドレス (default=`""` INADDR_ANY相当)
-- RECV_PATH: ESP32等から周波数情報をを受けるパス (default=`/frecv`)
-- SHARE_KEY: ESP32等から周波数情報を受けるときの共通キー (必須)
 - METRICS_PATH: OpenMetrics Exporterのパス (default=`/metrics`)
 - DUMP_BUFFER: 初回表示時に送るデータポイント数(default=60*10)
 - METRIC_BUFFER: OpenMetrics Exporterで処理するデータポイント数(default=30)
+- MQTT_BROKER: 周波数情報を受け取るMQTTブローカーの接続先 (例:`tcp://10.x.x.x:1883`。WireGuardトンネル越しにしか到達できない前提) (必須)
+- MQTT_CLIENT_ID: MQTT接続時のclientId (default=`freq-go-receiver`)
+- MQTT_USERNAME / MQTT_PASSWORD: MQTT接続の認証情報(ブローカーが要求する場合のみ)
+- MQTT_TOPIC_PREFIX: 購読するトピックのプレフィックス (default=`power/freq/`。`<prefix>#`を購読し、`<prefix>`以降をplace名として扱う)
+
+周波数情報の受信はMQTT subscribeのみに対応しています(旧HTTP+MD5署名方式の`/frecv`エンドポイントは廃止)。送信側(ファーム)がまだHTTP方式のままの場合は先にMQTT publishへ移行してください。トピック/ペイロードの契約はESP8266ファーム(`firm/ESP8266/src/MqttUplink.cpp`)・AVR側(`firm/AVR/utils/freq_sender.py`)と共通で、トピック`power/freq/<place>`にJSON `{"t":<epoch秒>,"f":<周波数>}`をQoS1・retain=trueでpublishする形式です。
 
 ### nginx
 
