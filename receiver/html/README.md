@@ -1,0 +1,19 @@
+# html/
+
+freqWatchの静的フロントエンド(`index.html`)。Goのバイナリとは別に配信する(nginxの設定例は`../README.md`参照)。ビルド/バンドルはせず、素の`<script>`タグのみでnpm/package.jsonは無い。
+
+## chartData.js
+
+`chartData.js`は`index.html`が使うDOM非依存のチャート/データロジック(`upsertDataPoint`, `isNewestReading`)を切り出したもの。ESモジュールなので、ページ側(`<script type="module" src="chartData.js">`。同ページの通常の`<script>`から呼べるよう`window`にも公開している)とNodeのテストファイルの両方から、同じファイルを`import`できる(ロジックの二重管理を避けている)。
+
+このロジックが必要な理由は、receiverへのMQTT配信が場所ごとに単調増加・重複なしとは限らないため。QoS1は「at-least-once」(同じデータが再配信されうる)であり、再接続後にセンサー側でバッファに溜まっていた古いタイムスタンプが、既に表示済みの新しいタイムスタンプの後に届くこともある。`index.html`の`dataLoader`とWebSocketハンドラは、チャートのdataset配列に直接pushせず、必ずこの2つの関数を経由するようにしている。
+
+## テスト
+
+```
+node --test html/chartData.test.mjs
+```
+
+追加インストール不要。Node組み込みのテストランナーを使う(Node 18以降。v22.11.0で動作確認済み)。`upsertDataPoint`/`isNewestReading`のみをカバーしており、`index.html`本体のDOM/Chart.js/WebSocket配線部分は自動化しておらず、ブラウザでの手動確認が必要。
+
+手動確認時の注意: `<script type="module">`は`file://`で直接開くとCORSでブロックされる。`html/`ディレクトリ自体を何らかのHTTPサーバ(例: `python -m http.server`)で配信して開くこと。このページはもともと`fetch`/WebSocketを使うためHTTPが前提であり、新たな制約ではない(なお`index.html`内の`targetHost`が指すのはデータ取得元のreceiverであって、receiver自体はこの`html/`を配信していない点に注意)。
