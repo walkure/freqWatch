@@ -71,8 +71,20 @@ func (h *openmetriucsHandler) sendAllMetrics(w http.ResponseWriter, flush bool) 
 			continue
 		}
 
+		// PeekFromOlder yields ascending Epoch order (Prometheus discards
+		// samples fed newest-first, so this matters), but MQTT QoS1
+		// at-least-once redelivery can still land the same Epoch twice.
+		// Prometheus logs a warning for duplicate-timestamp samples, so
+		// skip repeats of the immediately preceding Epoch here.
+		hasLast := false
+		var lastEpoch int64
 		drb.PeekFromOlder(func(it *databin.FreqDatum) bool {
+			if hasLast && it.Epoch == lastEpoch {
+				return false
+			}
 			fmt.Fprintf(w, "power_freq{place=\"%s\"} %f %d\n", place, it.Freq, it.Epoch*1000)
+			lastEpoch = it.Epoch
+			hasLast = true
 			return false
 		})
 		if flush {

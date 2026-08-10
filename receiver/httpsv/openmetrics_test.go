@@ -72,6 +72,32 @@ power_freq{place="test1"} 50.012000 4000
 	}
 }
 
+func Test_openmetrics_handlerDuplicateEpoch(t *testing.T) {
+	h := NewOpenMetricsHandler(databin.NewDataBin(10))
+
+	req := httptest.NewRequest("GET", "/metrics", nil)
+	res := httptest.NewRecorder()
+
+	// Simulates MQTT QoS1 at-least-once redelivering the same reading.
+	h.Update("test1", &databin.FreqDatum{Freq: 60.012, Epoch: 1})
+	h.Update("test1", &databin.FreqDatum{Freq: 60.012, Epoch: 1})
+	h.Update("test1", &databin.FreqDatum{Freq: 50.012, Epoch: 4})
+	h.ServeHTTP(res, req)
+
+	if res.Code != http.StatusOK {
+		t.Errorf("unexpected status code:%d\n", res.Code)
+	}
+
+	expected := `# HELP power_freq The frequency of power line.
+# TYPE power_freq gauge
+power_freq{place="test1"} 60.012000 1000
+power_freq{place="test1"} 50.012000 4000
+`
+	if got := res.Body.String(); got != expected {
+		t.Errorf("want %s, but %s", expected, got)
+	}
+}
+
 func Test_openmetrics_handlerMultiple(t *testing.T) {
 	h := NewOpenMetricsHandler(databin.NewDataBin(10))
 
