@@ -2,11 +2,16 @@
 #include <Wire.h>
 #include <ESP8266WiFi.h>
 
+#define ENABLE_AMBIENT
+#undef ENABLE_AMBIENT // Ambientサーバ(ambidata.io)障害中のため無効化。復旧したらこの#undef行を削除する
+
+#ifdef ENABLE_AMBIENT
 #include <AsyncAmbient.h>
 
 // https://github.com/khoih-prog/AsyncHTTPRequest_Generic#howto-fix-multiple-definitions-linker-error
 // #define _ASYNC_HTTP_LOGLEVEL_ 5
 #include <AsyncHTTPRequest_Generic.h>
+#endif
 
 #include <ESPAsyncWebServer.h>
 #include <Ticker.h>
@@ -18,10 +23,12 @@
 constexpr uint8_t I2C_SCL = 14;
 constexpr uint8_t I2C_SDA = 5;
 
+#ifdef ENABLE_AMBIENT
 const extern uint16_t ambient_ch;
 extern const char writeKey[];
 
 AsyncAmbient ambient(ambient_ch,writeKey);
+#endif
 
 float metricsFreq;
 void load(){
@@ -40,6 +47,7 @@ void load(){
   AQMI2CLCD.returnHome();
   AQMI2CLCD.print(freqMetric);
 
+#ifdef ENABLE_AMBIENT
   static auto ambientCount = 0;
   if(ambientCount > 30){
     ambient.set(1,freqMetric.c_str());
@@ -55,6 +63,7 @@ void load(){
     AQMI2CLCD.print(F(" "));
     ambientCount ++;
   }
+#endif
 
 }
 
@@ -128,7 +137,9 @@ void onWifiDisconnected(const WiFiEventStationModeDisconnected& event){
   mqttUplinkOnWifiDisconnected();
   freqCaptureEnd();
   server.end();
+#ifdef ENABLE_AMBIENT
   ambient.abort();
+#endif
   Serial.println(F("Reconnecting..."));
 
   WiFi.begin(FPSTR(wifiSSID), FPSTR(wifiPass));
