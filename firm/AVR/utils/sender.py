@@ -19,6 +19,7 @@ mqttClientId = 'freq-avr-' + place
 mqttTopic = 'power/freq/' + place
 mqttReconnectInterval = 5  # sec
 
+# サーバ障害中などで無効化したい場合はambientWriteKeyを空文字にする
 ambientWriteKey = 'HOGEHOGE'
 ambientChannelId = 114514
 ambientDataId = 'd1'
@@ -60,6 +61,8 @@ class ACFreqSender:
     __last_ambient_sent = 0
 
     async def __send_ambient_async(self,session:aiohttp.ClientSession,freq:float) -> bool:
+        if not ambientWriteKey:
+            return False
         now = int(time.time())
         if now <= self.__last_ambient_sent + 30:
             return False
@@ -114,9 +117,12 @@ class ACFreqSender:
 def main():
     if sys.platform == 'win32':
         # 既定のProactorEventLoopはadd_reader/add_writerが未実装で、aiomqttが内部で使うpaho-mqttの
-        # ソケット監視がNotImplementedErrorになる。SelectorEventLoopに切り替える(Windowsでの動作確認用)
-        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
-    loop = asyncio.get_event_loop()
+        # ソケット監視がNotImplementedErrorになる。SelectorEventLoopを明示的に使う(Windowsでの動作確認用)。
+        # asyncio.set_event_loop_policy()はPython 3.14で非推奨のため使わない。
+        loop = asyncio.SelectorEventLoop()
+        asyncio.set_event_loop(loop)
+    else:
+        loop = asyncio.get_event_loop()
     queue = asyncio.Queue()
 
     uartask = serial_asyncio.create_serial_connection(loop, lambda: ACFreqWatcher(queue), ttyDev, baudrate=9600)

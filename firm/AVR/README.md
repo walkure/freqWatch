@@ -34,6 +34,6 @@ Raspberry PiのUARTに繋いで観測データを流し込み、それを随時�
 
 設定は `sender.py` にベタ書きです。そのうちsystemdのunit file書きます。
 
-Ambientへのアップロードを使わない場合は、`__send_ambient_async`読んでるとこをコメントアウトしてください。
+Ambientへのアップロードを使わない場合は、`ambientWriteKey`を空文字にしてください。
 
 ※GPIOがPL011でなくminiUARTに繋がっていると取りこぼしてデータがもりもり化けるので、気をつけてください。
