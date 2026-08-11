@@ -35,6 +35,10 @@ IRAM_ATTR void captureIntrHandler(){
   _cap_sum_count ++;
 }
 
+// 直前1回分の集計。freqCaptureRead()からのみ触るのでvolatile不要
+uint32_t _last_sum = 0;
+uint16_t _last_count = 0;
+
 } // namespace
 
 void freqCaptureBegin() {
@@ -55,6 +59,22 @@ float freqCaptureRead() {
   _loading = false;
 //  interrupts();
 
-  //auto freq  = 80*1000*1000. / cap_value;
-  return 80*1000*1000. / ((float)cap_sum_value / cap_sum_count);
+  if (cap_sum_count == 0) {
+    // 信号断は直前の窓を持ち越さず即座にNaNとして検知する
+    _last_sum = 0;
+    _last_count = 0;
+    return NAN;
+  }
+
+  // 直前1回分と合算した移動窓平均にすることで、個々のパルス測定に乗る
+  // 独立なジッタ(回路ノイズ・ISR遅延など)を薄める。母数が倍になる分、
+  // 標準偏差はおよそ1/sqrt(2)になる(AVR版ファーム(../AVR)と同じ考え方)
+  auto total_sum = _last_sum + cap_sum_value;
+  auto total_count = _last_count + cap_sum_count;
+  auto afreq = 80*1000*1000. / ((float)total_sum / total_count);
+
+  _last_sum = cap_sum_value;
+  _last_count = cap_sum_count;
+
+  return afreq;
 }
