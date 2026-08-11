@@ -3,7 +3,7 @@
 # apt install python3-aiohttp python3-serial-asyncio
 # pip install aiomqtt   (Debianパッケージが無いのでpipで入れる)
 import asyncio,serial_asyncio,aiohttp,aiomqtt
-import json,logging,time
+import json,logging,sys,time
 
 place = 'tokyo'
 ttyDev = '/dev/ttyAMA0'
@@ -112,6 +112,10 @@ class ACFreqSender:
                     await asyncio.sleep(mqttReconnectInterval)
 
 def main():
+    if sys.platform == 'win32':
+        # 既定のProactorEventLoopはadd_reader/add_writerが未実装で、aiomqttが内部で使うpaho-mqttの
+        # ソケット監視がNotImplementedErrorになる。SelectorEventLoopに切り替える(Windowsでの動作確認用)
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
     loop = asyncio.get_event_loop()
     queue = asyncio.Queue()
 
