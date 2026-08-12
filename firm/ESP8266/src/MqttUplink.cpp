@@ -9,6 +9,19 @@
 
 extern const char place[];
 
+// TEMP: 検証用。wireguardif.cで定義した、遅延復号・遅延送信のポーリング関数
+extern "C" void wireguardif_poll_deferred_rx(void);
+extern "C" void wireguardif_poll_deferred_tx(void);
+
+// TEMP: 検証用。WireGuardをバイパスしてLAN上のブローカーに直結し、WireGuard自体が
+// GPIO ISRジッタの原因かどうかを切り分ける。検証後にこの#defineごと削除すること
+#define MQTT_BYPASS_WIREGUARD
+#undef MQTT_BYPASS_WIREGUARD // バイパス検証済み(ジッタ半減を確認)。次はWireGuard有効のまま送信タイミングと相関を見る
+#ifdef MQTT_BYPASS_WIREGUARD
+constexpr uint8_t BYPASS_BROKER_IP[4] = {192,168,0,200};
+constexpr uint16_t BYPASS_BROKER_PORT = 11883;
+#endif
+
 // --- WireGuard / MQTT config (defined in config.cpp) ---
 extern const char wgPrivateKey[];
 extern const char wgPeerPublicKey[];
@@ -99,7 +112,11 @@ void onMqttConnect(bool sessionPresent) {
 void onMqttDisconnect(AsyncMqttClientDisconnectReason reason) {
   Serial.print(F("MQTT disconnected. reason="));
   Serial.println((uint8_t)reason);
+#ifdef MQTT_BYPASS_WIREGUARD
+  if (WiFi.isConnected()) {
+#else
   if (WiFi.isConnected() && esp_wireguard_peer_is_up(&ctx) == ESP_OK) {
+#endif
     mqttReconnectTimer.once(2, connectToMqtt);
   }
 }
@@ -125,7 +142,11 @@ void mqttUplinkSetup() {
 
   mqttClient.onConnect(onMqttConnect);
   mqttClient.onDisconnect(onMqttDisconnect);
+#ifdef MQTT_BYPASS_WIREGUARD
+  mqttClient.setServer(IPAddress(BYPASS_BROKER_IP[0],BYPASS_BROKER_IP[1],BYPASS_BROKER_IP[2],BYPASS_BROKER_IP[3]), BYPASS_BROKER_PORT);
+#else
   mqttClient.setServer(mqttBrokerIP, mqttBrokerPort);
+#endif
   mqttClient.setClientId(mqttClientIdStr.c_str());
   mqttClient.setCleanSession(false);
   if (mqttUsernameStr.length() > 0) {
@@ -141,7 +162,9 @@ void mqttUplinkSetup() {
 }
 
 void mqttUplinkOnWifiGotIP() {
+#ifndef MQTT_BYPASS_WIREGUARD
   pingTicker.attach(PING_INTERVAL_SEC, [](){ doPing = true; });
+#endif
   doWifiReconnect = true;
 }
 
@@ -152,6 +175,11 @@ void mqttUplinkOnWifiDisconnected() {
 void mqttUplinkLoop() {
   if (doWifiReconnect) {
     doWifiReconnect = false;
+#ifdef MQTT_BYPASS_WIREGUARD
+    if (!timeSynced) { while (time(NULL) < 100) { delay(1000); } timeSynced = true; }
+    connectToMqtt();
+    return;
+#else
     if (!wgInitialized) {
       connectToWireguard();
       wgInitialized = true;
@@ -164,8 +192,10 @@ void mqttUplinkLoop() {
     if (!timeSynced) { while (time(NULL) < 100) { delay(1000); } timeSynced = true; }
     connectToMqtt();
     return;
+#endif
   }
 
+#ifndef MQTT_BYPASS_WIREGUARD
   if (doTimeout) {
     doTimeout = false;
     // グレースフルなdisconnect()は死んだトンネル越しにACKを待ち続け、_stateがDISCONNECTEDに戻らないまま
@@ -179,7 +209,14 @@ void mqttUplinkLoop() {
     mqPinger.Ping(mqttBrokerIP, 4, 200);   // タイムアウト(ms)の引数を忘れずに(Pinger::Pingにデフォルト値はない)
   }
 
+  wireguardif_poll_deferred_rx(); // TEMP: 検証用。遅延させた受信復号をここで実行する
+#endif
+
   drainSampleQueue();
+
+#ifndef MQTT_BYPASS_WIREGUARD
+  wireguardif_poll_deferred_tx(); // TEMP: 検証用。遅延させた実送信をここで実行する
+#endif
 }
 
 void mqttUplinkPush(float freq, time_t ts) {
