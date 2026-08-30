@@ -3,21 +3,30 @@
 // ハードウェア構成(EasyEDA回路図で確定済み):
 //   Pin1 PA1(OSCI) : TCXO 12MHz(HCMOS方形波)を直結。HSEバイパスモード、PLL不使用でSYSCLK=12MHzに直結し、
 //                     TCXOのppm精度をそのまま計測クロックに使う
-//   Pin5 PC1       : ソフトウェアUART TX(57600bps, ビットバンギング)。ESP8266のRXへ
+//   Pin5 PC1       : 未使用(以前はソフトウェアUART TXに使っていたが、ハードウェアUSART1へ
+//                     切替後は空きピン。lib/SoftUartは汎用ライブラリとしてリポジトリには残す)
 //   Pin6 PC2       : ゼロクロスパルス入力。AFIO_PCFR1.TIM2RM=01(部分リマップ1)でTIM2 CH2として使う
 //   Pin7 PC4       : 未使用(予備)
-//   Pin8 PD1(SWIO) : デバッグ/書き込み専用。PD4/PD5とbondingされた物理ピンだが、
-//                     ファーム側はこの物理ピンに一切触れない(USART1ペリフェラルは使わない)ので
-//                     SWIOを常時専有できる
+//   Pin8 PD1(SWIO)/PD4/PD5(USART1 TX) : ハードウェアUSART1(57600bps)のTXとして使う。ESP8266のRXへ。
+//                     J4M6(SOP8)ではこの物理ピンがSWIOとbondingされているため、USART1を有効化した
+//                     瞬間からSWD経由の再書き込みはできなくなる(下記「経緯」参照)
 //
-// 【重要な経緯】当初はUSART1のデフォルト配置(TX=PD5)をそのまま使う設計だったが、
-// CH32V003J4M6(SOP8)は「PD1(SWIO)・PD4・PD5」が同一物理ピン(Pin8)にbondingされており、
-// USART1のTXが取りうる4通りの位置(PD5/PD0/PD6/PC0)のうちSOP8に出ているのはPD5とPD6のみ、
-// PD6はPA1(OSCI)とbondingされたPin1と共有——という構造上、USART1ハードウェアペリフェラルを
-// 使う限りSWIOかOSCIのどちらかと必ず衝突することが判明した(実例: cnlohr/ch32fun issue #484、
-// takishita.jpブログ、nabe.adiary.jp/0652 等、複数の一次情報で裏取り済み)。
-// そのためUSART1ペリフェラルは使わず、空きピンPC1でソフトウェアUART(ビットバンギング)を
-// 実装することでこの問題を根本的に回避している。
+// 【経緯】当初はJ4M6(SOP8)で「PD1(SWIO)・PD4・PD5」が同一物理ピン(Pin8)にbondingされている
+// ことが判明し(USART1のTXが取りうる4通りの位置PD5/PD0/PD6/PC0のうちSOP8に出ているのはPD5と
+// PD6のみ、PD6もPA1(OSCI)とbondingされたPin1と共有——実例: cnlohr/ch32fun issue #484、
+// takishita.jpブログ、nabe.adiary.jp/0652 等で裏取り済み)、USART1を使う限りSWIOかOSCIのどちらかと
+// 必ず衝突するという理由で、空きピンPC1でのソフトウェアUART(ビットバンギング)に切り替えていた
+// (詳細な経緯・当時踏んだ実バグはSETUP.md 5節・12.2節、実装はlib/SoftUartに現存)。
+//
+// その後、「SWIOを潰してもwlink(WCH-LinkE用オープンソースCLI)の`erase --method power-off`で
+// 確実に復旧できるか」を実機で検証したところ(SETUP.md 12.8節)、ファームがPin8を電気的に
+// 駆動し続けている状態からでも問題なく復旧できることを確認できた。この結果を受けて、
+// ソフトウェアUART特有の設計リスク(絶対/相対時刻方式のビット幅計算、Delay_Us()の切り捨てバグ等、
+// いずれも実機で踏んだ実バグ)を完全に構造的に無くせるハードウェアUSART1へ切り替えた。
+// USART1のシフトレジスタは専用のボーレートジェネレータで自走するため、TIM2キャプチャ割り込みが
+// 送信中に割り込んでもビット幅が伸びる・化けるということが原理的に起こらない。
+// 切替直後にTIM2/PC2側のノイズ棄却率が一時的に上昇して見えたが、A/Bテストでファーム側が
+// 原因ではなくブレッドボード配線の物理劣化と判明している(SETUP.md 12.9節)。
 // 実機での書き込み・TIM2キャプチャ・UART送信(60Hzパルス入力)は確認済み(SETUP.md 12章参照)。
 //
 // 納期の都合でTCXO未実装のまま先行実験することを想定し、TCXO無しでも内蔵HSI(既定48MHz)で
@@ -32,7 +41,6 @@
 
 #include "debug.h" // Delay_Init()/Delay_Ms(): TCXOの起動時間を実時間で待つために使う
 #include "FreqLinkFrame.h"
-#include "SoftUart.h" // PC1でのソフトウェアUART送信(lib/SoftUart、5節参照)。SysTickのフリーラン化もこちらが行う
 
 // TCXO 12MHzをPSC=7(1/8分周)で1.5MHzカウントに落とす想定。
 // 50/60Hzパルス1周期(16.7〜20ms)で25000〜30000カウント程度となり、
@@ -68,18 +76,13 @@
 // 50サンプルごとに直前50サンプル分と合算した移動平均を取る(firm/AVRと同じ考え方)
 #define TARGET_SAMPLES     50
 
-// 9600bpsだと1フレーム(14バイト)の送信に約14.6msかかり、60Hzパルスの周期(約16.7ms)と
-// ほぼ同じ長さになるため、送信中にほぼ毎回TIM2キャプチャ割り込みと衝突してビットが化ける
-// (実機で"600759 50 08"のスペースが化ける等の形で確認済み)。
-//
-// ボーレートを上げて送信時間そのものを縮め、衝突確率を下げる方針にした。当初は相対時間
-// 方式のビット待ちで57600bps(1ビット16.8us)が全滅する実バグを踏んだが、これはソフトウェア
-// UART側の設計問題であって本ファイルの範囲外に切り出した(絶対時刻方式への修正の経緯・
-// 理由は[lib/SoftUart/SoftUart.c](../lib/SoftUart/SoftUart.c)のコメント参照)。
-// 送信時間は9600bpsの約1/6(約2.4ms)に縮み、60Hz周期との衝突確率も大幅に下がっている。
-// 化けたフレームはどのみちチェックサムで受信側が破棄するだけなので実害は無いが、化ける
-// 頻度自体を下げるためにボーレートを上げた。ESP8266側([FreqLink.cpp](../ESP8266/src/FreqLink.cpp))・
-// [PROTOCOL.md](../CH32V003/PROTOCOL.md)と揃えること。
+// ソフトウェアUART時代に9600bpsで踏んだ「送信時間(約14.6ms)が60Hzパルス周期(約16.7ms)と
+// ほぼ同じ長さになり、送信中にTIM2キャプチャ割り込みとほぼ毎回衝突してビットが化ける」問題を
+// 受けて57600bpsまで上げた経緯がある(詳細はSETUP.md 12.2節)。ハードウェアUSART1へ切り替えた
+// 今は、シフトレジスタが専用のボーレートジェネレータで自走するためTIM2割り込みと衝突しても
+// ビットが化けることは原理的に起こらず、この問題自体が構造的に無くなっている。57600bpsのままに
+// しているのはESP8266側([FreqLink.cpp](../ESP8266/src/FreqLink.cpp))・[PROTOCOL.md](../CH32V003/PROTOCOL.md)
+// との整合を保つためで、変更する積極的な理由は無いのでそのまま維持している。
 #define UART_BAUD          57600
 
 // TIM2の実効ティック周波数と、10ms未満(100Hz超相当)のパルスをノイズとして棄却する閾値。
@@ -115,8 +118,14 @@ static uint16_t s_lastNum = 0;
 // としか定義しておらず、"111"は未定義パターン。実際に同じCH32V003J4M6でデバッグピン絡みの
 // 書き込みが原因でWCH-LinkEから二度と書けなくなった実例(cnlohr/ch32fun issue #484)があるため、
 // GPIO_PinRemapConfig()を呼んだ直後は必ずSWCFGを既知の安全な値(000=SWD有効)へ明示的に
-// 書き戻す。書き込み不能になった場合の最終手段はWCH純正のWCH-LinkUtilityソフトにある
-// "Clear All Code Flash-By Power Off"機能(minichlinkの-uでは救えなかった報告がある)。
+// 書き戻す。
+//
+// なお本ファームは今やUSART1(下記HwUartInit())でPin8(SWIOとbonding)を常時電気駆動するため、
+// 実行中は上記バグの有無に関わらずSWD経由の通常アクセスができない状態になる。この状態からの
+// 復旧は`wlink erase --method power-off --chip CH32V003`(WCH-LinkUtilityの
+// "Clear All Code Flash-By Power Off"のオープンソース版相当、`tool-wlink`に同梱済み)で
+// 実機検証済み(SETUP.md 12.8節。cnlohr/ch32fun issue #484にあるminichlinkの`-u`が
+// 同種状況で救えなかったという報告は、wlinkの実装では再現しなかった)。
 static void RestoreSwdConfig(void)
 {
     AFIO->PCFR1 &= ~((uint32_t)0x7 << 24); // SWCFG[2:0] = 000
@@ -160,9 +169,7 @@ static void ClockInit_TCXO(void)
     // 上のDelay_Ms(10)は切替前(既定48MHz)の較正のままで正しい(切替前の実クロックが48MHzだから)。
     // しかしSysTickの物理カウント自体は現在の実クロックにそのまま追従するため、切替後に
     // Delay_Us()/Delay_Ms()を呼ぶ側は切替後のSystemCoreClockで再較正しないと較正がズレたままに
-    // なる(例: 48MHz較正のままTCXO 12MHzで動くと、実際の待ち時間が4倍に伸びる)。同様に、
-    // この後呼ぶSoftUartInit()もSystemCoreClockから1ビット分のSysTickカウント数を算出するため、
-    // 必ずSystemCoreClockが最終確定した後(このClockInit_TCXO()の戻り先)で呼ぶこと。
+    // なる(例: 48MHz較正のままTCXO 12MHzで動くと、実際の待ち時間が4倍に伸びる)。
     // ここでSystemCoreClockが最終確定した後にDelay_Init()を呼び直して較正をやり直す。
     Delay_Init();
 }
@@ -190,9 +197,54 @@ static void GpioAfioInit(void)
     GPIO_Init(GPIOC, &gpioInit);
     GPIO_PinRemapConfig(GPIO_PartialRemap1_TIM2, ENABLE); // TIM2 CH2 -> PC2
     RestoreSwdConfig();
+}
 
-    // PC1: ソフトウェアUART TX(GPIOCのクロックは上で有効化済みなので、この後の
-    // SoftUartInit(GPIOC, GPIO_Pin_1, ...)がそのままPC1を初期化できる)。
+// USART1(TX=PD5、デフォルト位置なのでAFIOリマップ不要)を初期化する。J4M6ではPD5がSWIOと
+// bondingされたPin8そのものなので、これを呼んだ時点でSWD経由の通常アクセスはできなくなる
+// (RestoreSwdConfig()のコメント、SETUP.md 5節・12.8節参照)。
+static void HwUartInit(uint32_t baud)
+{
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOD | RCC_APB2Periph_USART1, ENABLE);
+
+    GPIO_InitTypeDef gpioInit = {0};
+    gpioInit.GPIO_Pin   = GPIO_Pin_5;
+    gpioInit.GPIO_Mode  = GPIO_Mode_AF_PP;
+    gpioInit.GPIO_Speed = GPIO_Speed_10MHz;
+    GPIO_Init(GPIOD, &gpioInit);
+
+    USART_InitTypeDef usartInit = {0};
+    usartInit.USART_BaudRate            = baud;
+    usartInit.USART_WordLength          = USART_WordLength_8b;
+    usartInit.USART_StopBits            = USART_StopBits_1;
+    usartInit.USART_Parity              = USART_Parity_No;
+    usartInit.USART_Mode                = USART_Mode_Tx; // 一方向送信のみ(RXは使わない)
+    usartInit.USART_HardwareFlowControl = USART_HardwareFlowControl_None;
+    USART_Init(USART1, &usartInit);
+    USART_Cmd(USART1, ENABLE);
+}
+
+static void HwUartSendByte(uint8_t b)
+{
+    while (USART_GetFlagStatus(USART1, USART_FLAG_TXE) == RESET)
+    {
+    }
+    USART_SendData(USART1, b);
+}
+
+// 符号なし整数を10進ASCIIでそのまま送信する(診断ログ用途、チェックサム等の契約は無い)。
+static void HwUartSendUint32(uint32_t n)
+{
+    char    buf[10];
+    uint8_t i = 0;
+    do
+    {
+        buf[i++] = (char)((n % 10) + '0');
+        n /= 10;
+    } while (n > 0);
+    while (i > 0)
+    {
+        HwUartSendByte((uint8_t)buf[--i]);
+    }
 }
 
 static void Tim2CaptureInit(void)
@@ -304,19 +356,18 @@ void TIM2_IRQHandler(void)
 }
 
 // フレームの組み立て自体はFreqLinkFrame.c(ハードウェア非依存、ネイティブユニットテスト済み)が行う。
-// ここではできあがったバイト列をPC1からソフトウェアUARTで流すだけ。
+// ここではできあがったバイト列をPD5からハードウェアUSART1で流すだけ。
 // フレーム形式・チェックサムの仕様は ../PROTOCOL.md を参照。
 //
-// あえてTIM2割り込みは止めない。もし止めると、送信中(1フレーム約16ms)にゼロクロスエッジが
+// あえてTIM2割り込みは止めない。もし止めると、送信中(1フレーム分)にゼロクロスエッジが
 // 来てもISRが処理されるまでキャプチャレジスタが次のエッジで上書きされてしまい、その回の
 // diffが本来の2周期分の長さになって周波数計算に紛れ込む(移動平均で薄まるとはいえ実害はゼロ
-// ではない)。逆にTIM2割り込みを止めなければ、キャプチャ自体は常に正確なまま保たれ、
-// 代わりにビットバンギング中(SoftUartSendByte()内のポーリング待ち)にISRが割り込んで
-// ビット幅が数us伸びることがあるが、104us幅に対して数%程度なので大抵は許容範囲内。
-// 万一それでバイト化けしても
-// フレームのチェックサムが弾いて安全に破棄されるだけ(既存の設計そのもの)。
-// 「測定を汚してでも送信を守る」より「送信を犠牲にしてでも測定を守る」方が、このプロジェクトの
-// 目的(周波数計測精度)に合っているのでこちらを選んだ。
+// ではない)。ソフトウェアUART時代はこれとのトレードオフで「送信を犠牲にしてでも測定を守る」
+// 設計にしていたが(ビットバンギング中にISRが割り込むとビット幅が数us伸び得た)、ハードウェア
+// USART1のシフトレジスタは専用のボーレートジェネレータで自走するため、TIM2割り込みが
+// `HwUartSendByte()`のTXEポーリング待ちに割り込んでも次バイトの投入が遅れるだけで、送出中の
+// ビット自体が化けることは無い(UARTはバイトごとに独立してフレーミングされるため、バイト間の
+// 遅延はプロトコル上無害)。つまり今はトレードオフ自体が消えており、両方とも守られている。
 static void SendFrame(uint32_t freqX10000, uint16_t sampleCount)
 {
     char   buf[32];
@@ -324,7 +375,7 @@ static void SendFrame(uint32_t freqX10000, uint16_t sampleCount)
 
     for (size_t i = 0; i < len; i++)
     {
-        SoftUartSendByte((uint8_t)buf[i]);
+        HwUartSendByte((uint8_t)buf[i]);
     }
 }
 
@@ -337,26 +388,26 @@ static void SendDiag(void)
     const char prefix[] = "DIAG t=";
     for (size_t i = 0; prefix[i] != '\0'; i++)
     {
-        SoftUartSendByte((uint8_t)prefix[i]);
+        HwUartSendByte((uint8_t)prefix[i]);
     }
-    SoftUartSendUint32(s_totalCC2Events);
+    HwUartSendUint32(s_totalCC2Events);
 
     const char rPrefix[] = " r=";
     for (size_t i = 0; rPrefix[i] != '\0'; i++)
     {
-        SoftUartSendByte((uint8_t)rPrefix[i]);
+        HwUartSendByte((uint8_t)rPrefix[i]);
     }
-    SoftUartSendUint32(s_rejectedCount);
+    HwUartSendUint32(s_rejectedCount);
 
     const char oPrefix[] = " o=";
     for (size_t i = 0; oPrefix[i] != '\0'; i++)
     {
-        SoftUartSendByte((uint8_t)oPrefix[i]);
+        HwUartSendByte((uint8_t)oPrefix[i]);
     }
-    SoftUartSendUint32(s_overflowCount);
+    HwUartSendUint32(s_overflowCount);
 
-    SoftUartSendByte('\r');
-    SoftUartSendByte('\n');
+    HwUartSendByte('\r');
+    HwUartSendByte('\n');
 }
 
 int main(void)
@@ -364,7 +415,7 @@ int main(void)
     ClockInit_TCXO();
     ComputeTimingConstants(); // SystemCoreClockが確定した直後に呼ぶ(TCXO/HSIどちらでも正しく動くように)
     GpioAfioInit();           // GPIOCのクロック有効化・PC2(TIM2 CH2入力)設定はここで完了
-    SoftUartInit(GPIOC, GPIO_Pin_1, UART_BAUD); // PC1をソフトウェアUART TXとして初期化(lib/SoftUart)
+    HwUartInit(UART_BAUD);    // PD5(=Pin8、SWIOとbonding)をUSART1 TXとして初期化。以降SWDは使えなくなる
     Tim2CaptureInit();
 
     while (1)
