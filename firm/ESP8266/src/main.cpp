@@ -2,17 +2,6 @@
 #include <Wire.h>
 #include <ESP8266WiFi.h>
 
-#define ENABLE_AMBIENT
-#undef ENABLE_AMBIENT // Ambientサーバ(ambidata.io)障害中のため無効化。復旧したらこの#undef行を削除する
-
-#ifdef ENABLE_AMBIENT
-#include <AsyncAmbient.h>
-
-// https://github.com/khoih-prog/AsyncHTTPRequest_Generic#howto-fix-multiple-definitions-linker-error
-// #define _ASYNC_HTTP_LOGLEVEL_ 5
-#include <AsyncHTTPRequest_Generic.h>
-#endif
-
 #include <ESPAsyncWebServer.h>
 #include <Ticker.h>
 #include <AQMLCD.h>
@@ -22,13 +11,6 @@
 
 constexpr uint8_t I2C_SCL = 14;
 constexpr uint8_t I2C_SDA = 5;
-
-#ifdef ENABLE_AMBIENT
-const extern uint16_t ambient_ch;
-extern const char writeKey[];
-
-AsyncAmbient ambient(ambient_ch,writeKey);
-#endif
 
 float metricsFreq;
 
@@ -261,25 +243,6 @@ void load(time_t now){
   pushNewFrames(pushEpoch);
   AQMI2CLCD.returnHome();
   AQMI2CLCD.print(freqMetric);
-
-#ifdef ENABLE_AMBIENT
-  static auto ambientCount = 0;
-  if(ambientCount > 30){
-    ambient.set(1,freqMetric.c_str());
-    auto bresult = ambient.send();
-    if(bresult){
-      //Serial.println("Sent ambient");
-    }else{
-      Serial.println("Sent ambient. failed...");
-    }
-    ambientCount = 0;
-    AQMI2CLCD.print(F("*"));
-  }else{
-    AQMI2CLCD.print(F(" "));
-    ambientCount ++;
-  }
-#endif
-
 }
 
 void startServer();
@@ -329,14 +292,12 @@ void updateLcdLinkStatus() {
     lastLine2 = line2;
   }
 
-#ifndef ENABLE_AMBIENT  // Ambient有効時は8桁目を送信マークに使う(load()参照)
   char mark = !wifiUp ? '-' : (mqttUplinkConnected() ? '*' : '?');
   if (mark != lastMark) {
     AQMI2CLCD.setLocate(7,0);
     AQMI2CLCD.print(mark);
     lastMark = mark;
   }
-#endif
 }
 
 void setup() {
@@ -410,9 +371,6 @@ void onWifiDisconnected(const WiFiEventStationModeDisconnected& event){
 
   mqttUplinkOnWifiDisconnected();
   server.end();
-#ifdef ENABLE_AMBIENT
-  ambient.abort();
-#endif
   Serial.println(F("Reconnecting..."));
 
   WiFi.begin(FPSTR(wifiSSID), FPSTR(wifiPass));
