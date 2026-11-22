@@ -25,7 +25,7 @@ static bool writeUDec(uint32_t v, char *buf, size_t bufLen, size_t *pos)
     return true;
 }
 
-size_t freqLinkBuildFrame(uint32_t freqX10000, uint16_t sampleCount, char *buf, size_t bufLen)
+size_t freqLinkBuildFrame(uint32_t freqX10000, uint16_t sampleCount, uint16_t rejectedCount, char *buf, size_t bufLen)
 {
     size_t pos = 0;
 
@@ -49,7 +49,18 @@ size_t freqLinkBuildFrame(uint32_t freqX10000, uint16_t sampleCount, char *buf, 
     }
     buf[pos++] = ' ';
 
-    // チェックサムはfreq_x10000の文字列+' '+sample_countの文字列+' '(=ここまでのbuf[0..pos))のXOR
+    if (!writeUDec(rejectedCount, buf, bufLen, &pos))
+    {
+        return 0;
+    }
+    if (pos >= bufLen)
+    {
+        return 0;
+    }
+    buf[pos++] = ' ';
+
+    // チェックサムはfreq_x10000の文字列+' '+sample_countの文字列+' '+rejected_countの文字列+' '
+    // (=ここまでのbuf[0..pos))のXOR
     uint8_t chk = 0;
     for (size_t i = 0; i < pos; i++)
     {

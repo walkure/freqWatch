@@ -11,11 +11,11 @@
 
 namespace {
 
-void expectFrame(uint32_t freqX10000, uint16_t sampleCount, const char *expected) {
+void expectFrame(uint32_t freqX10000, uint16_t sampleCount, uint16_t rejectedCount, const char *expected) {
   char   buf[64];
   size_t expectedLen = strlen(expected);
 
-  size_t len = freqLinkBuildFrame(freqX10000, sampleCount, buf, sizeof(buf));
+  size_t len = freqLinkBuildFrame(freqX10000, sampleCount, rejectedCount, buf, sizeof(buf));
 
   TEST_ASSERT_EQUAL_UINT32(expectedLen, len);
   TEST_ASSERT_EQUAL_UINT8_ARRAY((const uint8_t *)expected, (const uint8_t *)buf, expectedLen);
@@ -29,50 +29,50 @@ void tearDown(void) {}
 // --- 正常系(ESP8266側FreqLinkParserのテストと同じ値・同じチェックサムで突き合わせてある) ---
 
 void test_builds_frame_from_protocol_example(void) {
-  expectFrame(499876u, 50u, "499876 50 08\r\n");
+  expectFrame(499876u, 50u, 0u, "499876 50 0 18\r\n");
 }
 
 void test_builds_frame_zero_values(void) {
-  expectFrame(0u, 0u, "0 0 00\r\n");
+  expectFrame(0u, 0u, 0u, "0 0 0 10\r\n");
 }
 
 void test_builds_frame_large_values(void) {
-  expectFrame(600000u, 100u, "600000 100 37\r\n");
+  expectFrame(600000u, 100u, 3u, "600000 100 3 24\r\n");
 }
 
 void test_builds_frame_max_sample_count(void) {
-  expectFrame(123456u, 65535u, "123456 65535 37\r\n");
+  expectFrame(123456u, 65535u, 7u, "123456 65535 7 20\r\n");
 }
 
 void test_builds_frame_single_digit_sample(void) {
-  expectFrame(50000u, 1u, "50000 1 04\r\n");
+  expectFrame(50000u, 1u, 1u, "50000 1 1 15\r\n");
 }
 
 void test_builds_frame_max_values(void) {
-  // freq_x10000がuint32_tの最大値、sample_countがuint16_tの最大値の場合
-  expectFrame(4294967295u, 65535u, "4294967295 65535 3D\r\n");
+  // freq_x10000がuint32_tの最大値、sample_count/rejected_countがuint16_tの最大値の場合
+  expectFrame(4294967295u, 65535u, 65535u, "4294967295 65535 65535 2D\r\n");
 }
 
 // --- バッファ不足 ---
 
 void test_returns_zero_when_buffer_too_small(void) {
-  char buf[8]; // "499876 50 08\r\n"(14バイト)には足りない
-  size_t len = freqLinkBuildFrame(499876u, 50u, buf, sizeof(buf));
+  char buf[8]; // "499876 50 0 18\r\n"(16バイト)には足りない
+  size_t len = freqLinkBuildFrame(499876u, 50u, 0u, buf, sizeof(buf));
   TEST_ASSERT_EQUAL_UINT32(0u, len);
 }
 
 void test_returns_zero_for_zero_length_buffer(void) {
   char buf[1];
-  size_t len = freqLinkBuildFrame(0u, 0u, buf, 0);
+  size_t len = freqLinkBuildFrame(0u, 0u, 0u, buf, 0);
   TEST_ASSERT_EQUAL_UINT32(0u, len);
 }
 
 void test_succeeds_with_exact_size_buffer(void) {
-  // "0 0 00\r\n" はちょうど8バイト
-  char buf[8];
-  size_t len = freqLinkBuildFrame(0u, 0u, buf, sizeof(buf));
-  TEST_ASSERT_EQUAL_UINT32(8u, len);
-  TEST_ASSERT_EQUAL_UINT8_ARRAY((const uint8_t *)"0 0 00\r\n", (const uint8_t *)buf, 8);
+  // "0 0 0 10\r\n" はちょうど10バイト
+  char buf[10];
+  size_t len = freqLinkBuildFrame(0u, 0u, 0u, buf, sizeof(buf));
+  TEST_ASSERT_EQUAL_UINT32(10u, len);
+  TEST_ASSERT_EQUAL_UINT8_ARRAY((const uint8_t *)"0 0 0 10\r\n", (const uint8_t *)buf, 10);
 }
 
 int main(int argc, char **argv) {
