@@ -40,7 +40,11 @@ float metricsFreq;
 // 「2件の秒」が交互に起きるのは避けられない。保留が1件だけだと、0件の秒が来る前に次のフレームが
 // 届いた時に捨てるしかなく、約10時間で9件を捨て・12秒が抜けていた(2026-11-16夜間試験)。
 // 保留を数件持てば、後に来る0件の秒でほぼ吸収できる。代わりにtが最大PENDING_MAX秒遅れうる。
-struct FramePushStats { uint32_t emptySec, backfilled, pendingUsed, dropped; };
+// ただし保留は0件の秒にしか消化されないので、到着の位相が安定している(1秒に1件ずつ確実に届く)と
+// 保留が残り続け、tが実時刻から遅れたまま固定される(2026-11-23、起動直後のWiFi接続中に0件と2件の秒が
+// 出て1件残り、以後ずっと1秒遅れた)。保留がPENDING_STUCK_SEC秒続けて減らなければ、遅れが固定されたと
+// みなして最も古い1件を捨て、tを実時刻に戻す。通常の0件/2件の行き来なら0件の秒がすぐ来るので該当しない。
+struct FramePushStats { uint32_t emptySec, backfilled, pendingUsed, dropped, stuckDropped; };
 FramePushStats s_framePush = {};
 // 最後に積んだtの秒。NTP同期時はmqttUplinkResolveProvisional()と同じく実時刻へ付け替える
 // (付け替えないと、同期直後の「前の秒が空き」判定が仮タイムスタンプ基準になり、付け替え済みの
@@ -48,11 +52,13 @@ FramePushStats s_framePush = {};
 time_t s_lastPushedSec = 0;
 
 constexpr size_t PENDING_MAX = 3;
+constexpr uint32_t PENDING_STUCK_SEC = 60;
 
 void pushNewFrames(time_t now) {
   static uint32_t lastSeenFrames = 0;
   static uint32_t pending[PENDING_MAX];
   static size_t   pendingCount = 0;
+  static uint32_t pendingStuckSec = 0; // 保留が減らずに残っている連続秒数
 
   // 候補 = 保留(古い順) + 新着フレーム(古い順)
   uint32_t cand[PENDING_MAX + 8];
@@ -105,6 +111,17 @@ void pushNewFrames(time_t now) {
   for (size_t i = use + skip; i < nc; i++) {
     pending[pendingCount++] = cand[i];
   }
+
+  if (pendingCount == 0 || pendingCount < fromPending) {
+    pendingStuckSec = 0;
+  } else if (++pendingStuckSec >= PENDING_STUCK_SEC) {
+    for (size_t i = 1; i < pendingCount; i++) {
+      pending[i - 1] = pending[i];
+    }
+    pendingCount--;
+    s_framePush.stuckDropped++;
+    pendingStuckSec = 0;
+  }
 }
 
 void load(time_t now){
@@ -152,6 +169,8 @@ void load(time_t now){
   Serial.print(s_framePush.pendingUsed);
   Serial.print(F(" fDrop="));
   Serial.print(s_framePush.dropped);
+  Serial.print(F(" fStuck="));
+  Serial.print(s_framePush.stuckDropped);
   Serial.print(F(" uOvf="));
   Serial.print(freqLinkUartOverrunCount());
   Serial.print(F(" uErr="));
