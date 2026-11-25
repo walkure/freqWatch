@@ -11,8 +11,10 @@
 //   Pin7 PC4       : 未使用
 //   Pin8 PD1(SWIO)/PD4/PD5 : USART1 TX(74880bps)。ESP8266のRXへ。
 //                     J4M6ではこの3つが同じ物理ピンなので、USART1を有効化した時点から
-//                     SWD経由の通常アクセスはできない。再書き込みは`wlink erase --method power-off`
-//                     (`pio run -e genericCH32V003J4M6 -t recover_swio`)で消去してから行う(BRINGUP_LOG.md 1.8節)。
+//                     SWD経由の通常アクセスはできない。そこで起動後SWIO_WINDOW_MSの間はUSART1を
+//                     有効にせず、その間に電源を入れ直せば普通に書き込めるようにしている。
+//                     WCH-LinkEだけから給電しているなら`wlink erase --method power-off`
+//                     (`pio run -e genericCH32V003J4M6 -t recover_swio`)で消去してからでも書ける(BRINGUP_LOG.md 1.8節)。
 //
 // TCXOがロックできなければ周波数は測らず、ERR tcxo_lock_failed行だけを送り続ける
 // (HSIフォールバックの精度不明な値をESP8266/MQTTへ流さないため)。
@@ -40,6 +42,7 @@
 // 端数の波を捨てることはない。グリッドはTCXOで刻むので、ESP8266(NTP)の秒とのずれは
 // TCXOの偏差(ppmオーダー、数日で1秒程度)だけになり、ESP8266側の保留キューで吸収できる。
 // freq_x10000は今回+前回フレーム(連続した約2秒の区間)を合わせて算出する。
+// ゲートを張り直した直後(起動直後・信号が戻った直後)の1区間はフレームを送らない。
 
 // ESP8266はハードウェアUART0で受信する。UART0は送受信で同じボーレートしか使えず、TXはESP8266の
 // 診断出力と兼用なので、ESP8266のROMブートローダと同じ74880bpsにしてある。
@@ -51,6 +54,21 @@
 // より少し長くして、NaNになった後も原因を区別できるようにしている。
 #define NO_SIGNAL_TIMEOUT_MS       5000
 #define NO_SIGNAL_REPORT_INTERVAL_MS 1000
+
+// 有効なエッジの間隔がこれを超えたら、パルスが欠けた(短い信号断・ACをつないだ瞬間など)とみなし、
+// ゲートを張り直す(張り直し直後の区間は送らない)。欠けたまま区間を確定すると、周期数だけ少なく
+// 区間長はそのままのフレームになり、周波数が低く出る(パルス2つ欠けで60Hz→57.97Hzを実測)。
+// 60Hzで1つ欠けると33.3ms、50Hzで1つ欠けると40msになる。一方、ノイズを有効エッジとして受理した
+// 直後の本物のエッジは10ms棄却で落ちるので、50Hzでは間隔が最大で20+10=30ms弱まで延びうる。
+// 30msはその両方の間にある(超えるのは欠けたときだけ)。
+#define PULSE_GAP_MAX_MS           30
+
+// 起動してからUSART1(=Pin8をSWIOからTXに切り替える)を有効にするまでの待ち時間(ms)。
+// 本番に近い基板では3.3VをESP8266と共有していて大きなコンデンサもあり、WCH-LinkEが電源を切って
+// 入れ直す消去(recover_swio)が効かなかった(2026-11-25)。この時間内なら起動直後でもSWIOが
+// 生きているので、基板の電源を入れ直してすぐ書き込めばよい。その分、CH32V003が再起動したときの
+// フレームの欠けが延びる。
+#define SWIO_WINDOW_MS             2000
 
 // TIM2の実効ティック周波数と、10ms未満(100Hz超相当)のパルスをノイズとして棄却する閾値。
 // クロック源(TCXO or HSIフォールバック)が確定した後、main()冒頭で設定される。
@@ -84,6 +102,7 @@ static volatile uint32_t s_gateDeadline      = 0; // 次のゲート境界(TCXO 
 static volatile uint32_t s_gateStartOverflow = 0; // 開始エッジ時点のオーバーフロー回数(フル精度、再同期判定用)
 static volatile uint16_t s_gateCycles        = 0; // 開始エッジ以降の有効周期数
 static uint32_t          s_gateResyncOverflows = 0; // 区間がこれ以上長引いたら信号断とみなして張り直す
+static uint32_t          s_pulseGapMaxTicks    = 0; // 有効エッジの間隔がこれを超えたらパルス欠けとみなして張り直す
 
 // --- main側へ渡すスナップショット(1秒に1回更新。main側はTIM2割り込みを止めて一括で読む) ---
 static volatile uint32_t s_snapSpan       = 0; // 区間長[ティック]
@@ -167,6 +186,7 @@ static void ComputeTimingConstants(void)
     // その区間は捨ててゲートを張り直す。32bitタイムスタンプの符号付き比較が破綻する(約24分超の
     // 信号断)より前に必ずここで張り直されるので、長時間の断の後でも誤ったフレームは出ない。
     s_gateResyncOverflows = (uint32_t)(((uint64_t)s_tim2TickHz * 2ULL) / 65536ULL);
+    s_pulseGapMaxTicks    = (uint32_t)(((uint64_t)s_tim2TickHz * PULSE_GAP_MAX_MS) / 1000ULL);
 }
 
 static void GpioAfioInit(void)
@@ -308,9 +328,11 @@ void TIM2_IRQHandler(void)
                 s_prevTimestamp = timestamp;
                 s_lastCaptureOverflowCount = oc; // 切り捨てないフル精度の値を保持
 
-                if (!s_gateRunning || (oc - s_gateStartOverflow) > s_gateResyncOverflows)
+                // diffは下位32bitの差なので長い断では折り返すが、その場合は前半の判定(フル精度)で張り直される
+                if (!s_gateRunning || (oc - s_gateStartOverflow) > s_gateResyncOverflows ||
+                    diff > s_pulseGapMaxTicks)
                 {
-                    // 初回、または信号断で区間が長引いた: この区間は捨て、このエッジからゲートを張り直す
+                    // 初回、信号断で区間が長引いた、またはパルスが欠けた: この区間は捨て、このエッジからゲートを張り直す
                     s_gateStartTs       = timestamp;
                     s_gateStartOverflow = oc;
                     s_gateDeadline      = timestamp + s_tim2TickHz;
@@ -545,6 +567,7 @@ int main(void)
 {
     CaptureResetCause(); // 他の初期化より前に読む
     uint8_t tcxoLocked = ClockInit_TCXO();
+    Delay_Ms(SWIO_WINDOW_MS); // この間はPin8がSWIOのままなので書き込める(SWIO_WINDOW_MSの説明参照)
     HwUartInit(UART_BAUD); // PD5(=Pin8、SWIOと同じピン)をUSART1 TXとして初期化。以降SWDは使えなくなる
 
     if (!tcxoLocked)
@@ -584,19 +607,26 @@ int main(void)
 
             if (!contiguous)
             {
-                // 張り直し直後(前フレームと区間がつながっていない)は今回分だけで算出する
+                // 張り直し直後(起動直後・信号が戻った直後)の区間は送らず、次フレームの2秒平均にも使わない。
+                // 信号が戻った瞬間はパルスが欠けて周期数を少なく数えることがあり、実際に後からACを
+                // つないだとき、57.97Hz(2周期欠け)と、それを平均に含んだ58.97Hzが送られた。
+                // 次のフレームは今回分を含めず、その1秒だけで算出する。
                 s_lastSpan   = 0;
                 s_lastCycles = 0;
             }
-
-            // 今回+前回フレーム(連続した約2秒の区間)の周期数/区間長で算出(レシプロカル計測)
-            uint32_t totalSpan   = s_lastSpan + currentSpan;
-            uint32_t totalCycles = (uint32_t)s_lastCycles + currentCycles;
-
-            if (totalSpan != 0 && currentCycles != 0)
+            else
             {
-                uint32_t freqX10000 = (uint32_t)(((uint64_t)s_tim2TickHz * 10000ULL * totalCycles) / totalSpan);
-                SendFrame(freqX10000, currentCycles, currentRejected);
+                // 今回+前回フレーム(連続した約2秒の区間)の周期数/区間長で算出(レシプロカル計測)
+                uint32_t totalSpan   = s_lastSpan + currentSpan;
+                uint32_t totalCycles = (uint32_t)s_lastCycles + currentCycles;
+
+                if (totalSpan != 0 && currentCycles != 0)
+                {
+                    uint32_t freqX10000 = (uint32_t)(((uint64_t)s_tim2TickHz * 10000ULL * totalCycles) / totalSpan);
+                    SendFrame(freqX10000, currentCycles, currentRejected);
+                }
+                s_lastSpan   = currentSpan;
+                s_lastCycles = currentCycles;
             }
 
             // PVDの回数が増えていればフレームの直後に1行だけ送る(1秒に最大1行)
@@ -606,9 +636,6 @@ int main(void)
                 SendPvdReport(pvdCount);
                 s_pvdReportedCount = pvdCount;
             }
-
-            s_lastSpan   = currentSpan;
-            s_lastCycles = currentCycles;
         }
         else
         {
