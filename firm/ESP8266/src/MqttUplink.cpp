@@ -44,8 +44,8 @@ void loadRuntimeConfig() {
 
   mqttClientIdStr = String(F("freq-esp8266-")) + FPSTR(place);
   mqttTopicStr = String(F("power/freq/")) + FPSTR(place);
-  mqttErrorTopicStr = mqttTopicStr + F("/error"); // 例: power/freq/kyoto/error
-  mqttStatusTopicStr = mqttTopicStr + F("/status"); // 例: power/freq/kyoto/status
+  mqttErrorTopicStr = mqttTopicStr + F("/error"); // 例: power/freq/<place>/error
+  mqttStatusTopicStr = mqttTopicStr + F("/status"); // 例: power/freq/<place>/status
 }
 
 wireguard_ctx_t ctx = {0};

@@ -56,7 +56,7 @@ bool mqttUplinkConnected();
 
 // CH32V003がエラー行(ERR tcxo_lock_failed / ERR no_zerocross_signal、../CH32V003/PROTOCOL.md参照)を
 // 送ってきた時にload()から呼ぶ。周波数データとは別のトピック("<mqttTopicStr>/error"、例:
-// power/freq/kyoto/error)にQoS1・retainなしでpublishする。detailはエラー種別ごとの付随値
+// power/freq/<place>/error)にQoS1・retainなしでpublishする。detailはエラー種別ごとの付随値
 // (tcxo_lock_failedならclk=の値)。
 void mqttUplinkPushError(const char *errorType, uint32_t detail);
 
