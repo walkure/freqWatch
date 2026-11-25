@@ -1,0 +1,17 @@
+# CH32V003 → MQTT 送信スクリプト。/etc/systemd/system/ にコピーして使う(README.md)
+[Unit]
+Description=freqWatch CH32V003 to MQTT sender
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=freq
+Group=freq
+WorkingDirectory=/opt/freq-sender
+ExecStart=/opt/freq-sender/venv/bin/python -u /opt/freq-sender/freq_mqtt_sender.py -c /opt/freq-sender/config.toml
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

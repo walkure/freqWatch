@@ -1,0 +1,31 @@
+# freq_mqtt_sender.py の設定。config.toml にコピーして書き換える(config.toml はgitの管理対象外)。
+
+# 設置場所の名前。トピックは <mqtt.topic_prefix><place>(例: power/freq/<place>)
+place = "PLACE_NAME"
+
+# 通信断に備えて溜めておくサンプルの上限(1秒1件なので3600で約1時間。超えたら古いものから捨てる)
+queue_max = 3600
+
+# statusトピックを送る間隔(秒)
+status_interval = 60
+
+# NTPで時計が合うまで(timedatectlのNTPSynchronized=yes)は送らない。RTCの無いRaspberry Piでは必ずtrueにする
+require_ntp_sync = true
+
+[serial]
+# USB-UART変換のデバイス。/dev/ttyUSB0 は抜き差しで番号が変わることがあるので by-id で指定する
+device = "/dev/serial/by-id/usb-FTDI_FT231X_USB_UART_XXXXXXXX-if00-port0"
+baud = 74880
+# 開けない・抜けたときに開き直す間隔(秒)。挿し直したとき、欠けるのはおおよそ「抜いていた時間+この間隔」
+retry_sec = 1
+
+[mqtt]
+# WireGuardトンネルの向こうのブローカー
+host = "BROKER_ADDRESS"
+port = 1883
+username = ""
+password = ""
+# 省略時は "freq-rpi-" + place。ほかの機器(ESP8266は freq-esp8266-、AVRは freq-avr-)と重ならないこと
+# client_id = "freq-rpi-PLACE_NAME"
+# 試験時は "test/freq/" などにすると、本番のreceiver(power/freq/# を購読)に拾われない
+topic_prefix = "power/freq/"
