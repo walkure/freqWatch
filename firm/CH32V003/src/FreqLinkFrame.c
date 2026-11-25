@@ -2,7 +2,33 @@
 
 #include <stdbool.h>
 
-static bool writeUDec(uint32_t v, char *buf, size_t bufLen, size_t *pos)
+typedef struct
+{
+    char  *buf;
+    size_t len;
+    size_t pos;
+    bool   ok;
+} Writer;
+
+static void putChar(Writer *w, char c)
+{
+    if (!w->ok || w->pos >= w->len)
+    {
+        w->ok = false;
+        return;
+    }
+    w->buf[w->pos++] = c;
+}
+
+static void putStr(Writer *w, const char *s)
+{
+    while (*s != '\0')
+    {
+        putChar(w, *s++);
+    }
+}
+
+static void putUDec(Writer *w, uint32_t v)
 {
     char    digits[10]; // uint32_tの最大は10桁
     uint8_t n = 0;
@@ -13,70 +39,67 @@ static bool writeUDec(uint32_t v, char *buf, size_t bufLen, size_t *pos)
         v /= 10;
     } while (v > 0);
 
-    if (*pos + n > bufLen)
-    {
-        return false;
-    }
-
     while (n > 0)
     {
-        buf[(*pos)++] = digits[--n];
+        putChar(w, digits[--n]);
     }
-    return true;
 }
 
-size_t freqLinkBuildFrame(uint32_t freqX10000, uint16_t sampleCount, uint16_t rejectedCount, char *buf, size_t bufLen)
+static void putKey(Writer *w, const char *key, uint32_t v)
 {
-    size_t pos = 0;
+    putStr(w, key);
+    putChar(w, '=');
+    putUDec(w, v);
+    putChar(w, ' ');
+}
 
-    if (!writeUDec(freqX10000, buf, bufLen, &pos))
-    {
-        return 0;
-    }
-    if (pos >= bufLen)
-    {
-        return 0;
-    }
-    buf[pos++] = ' ';
-
-    if (!writeUDec(sampleCount, buf, bufLen, &pos))
-    {
-        return 0;
-    }
-    if (pos >= bufLen)
-    {
-        return 0;
-    }
-    buf[pos++] = ' ';
-
-    if (!writeUDec(rejectedCount, buf, bufLen, &pos))
-    {
-        return 0;
-    }
-    if (pos >= bufLen)
-    {
-        return 0;
-    }
-    buf[pos++] = ' ';
-
-    // チェックサムはfreq_x10000の文字列+' '+sample_countの文字列+' '+rejected_countの文字列+' '
-    // (=ここまでのbuf[0..pos))のXOR
+// ここまでに書いた全バイト(末尾の空白込み)のXORを大文字2桁の16進で付け、行を閉じる
+static size_t finish(Writer *w)
+{
     uint8_t chk = 0;
-    for (size_t i = 0; i < pos; i++)
+    if (w->ok)
     {
-        chk ^= (uint8_t)buf[i];
+        for (size_t i = 0; i < w->pos; i++)
+        {
+            chk ^= (uint8_t)w->buf[i];
+        }
     }
-
-    if (bufLen - pos < 4) // 2桁16進 + "\r\n"
-    {
-        return 0;
-    }
-
     static const char hex[] = "0123456789ABCDEF";
-    buf[pos++] = hex[(chk >> 4) & 0xF];
-    buf[pos++] = hex[chk & 0xF];
-    buf[pos++] = '\r';
-    buf[pos++] = '\n';
+    putChar(w, hex[(chk >> 4) & 0xF]);
+    putChar(w, hex[chk & 0xF]);
+    putChar(w, '\r');
+    putChar(w, '\n');
+    return w->ok ? w->pos : 0;
+}
 
-    return pos;
+size_t freqLinkBuildReport(uint32_t seg, uint32_t n, uint32_t ts, char *buf, size_t bufLen)
+{
+    Writer w = {buf, bufLen, 0, true};
+    putStr(&w, "R ");
+    putUDec(&w, seg);
+    putChar(&w, ' ');
+    putUDec(&w, n);
+    putChar(&w, ' ');
+    putUDec(&w, ts);
+    putChar(&w, ' ');
+    return finish(&w);
+}
+
+size_t freqLinkBuildStatus(const FreqLinkStatus *st, char *buf, size_t bufLen)
+{
+    Writer w = {buf, bufLen, 0, true};
+    putStr(&w, "S ");
+    putKey(&w, "rej", st->rej);
+    putKey(&w, "pvd", st->pvd);
+    putKey(&w, "rovr", st->rovr);
+    putKey(&w, "nosig", st->nosig ? 1u : 0u);
+    if (st->nosig)
+    {
+        putKey(&w, "sc", st->sc);
+        putKey(&w, "th", st->th);
+        putKey(&w, "oc", st->oc);
+        putKey(&w, "lco", st->lco);
+        putKey(&w, "hp", st->hp);
+    }
+    return finish(&w);
 }

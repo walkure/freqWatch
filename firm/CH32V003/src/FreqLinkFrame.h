@@ -3,18 +3,32 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// CH32V003 -> ESP8266 送信フレームの構築(ハードウェア非依存の純粋ロジック)。
-// フレーム契約は ../PROTOCOL.md を参照:
-//   "<freq_x10000> <sample_count> <rejected_count> <checksum>\r\n"  (checksumは大文字2桁16進)
+// CH32V003 -> ホスト(ESP8266・Python送信)へ送る行の組み立て(ハードウェア非依存の純粋ロジック)。
+// 形式は ../PROTOCOL.md の「累計報告行」を参照:
+//   "R <seg> <n> <ts> <checksum>\r\n"
+//   "S rej=<n> pvd=<n> rovr=<n> nosig=<0|1>[ sc=<n> th=<n> oc=<n> lco=<n> hp=<n>] <checksum>\r\n"
+// checksumは、先頭からchecksum直前の空白までの全バイトのXORを大文字2桁の16進にしたもの。
 //
-// buf に書き込んだバイト数を返す('\0'終端は付与しない、UART送信でそのまま使う用途のため)。
-// buf/bufLenが小さすぎて書ききれない場合は何も書き込まず0を返す。
+// どちらも buf に書き込んだバイト数を返す('\0'終端は付けない、UARTでそのまま送るため)。
+// buf/bufLenが小さすぎて書ききれない場合は0を返す(bufの中身は不定)。
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-size_t freqLinkBuildFrame(uint32_t freqX10000, uint16_t sampleCount, uint16_t rejectedCount, char *buf, size_t bufLen);
+size_t freqLinkBuildReport(uint32_t seg, uint32_t n, uint32_t ts, char *buf, size_t bufLen);
+
+typedef struct
+{
+    uint32_t rej;   // 起動後にノイズとして棄却したパルスの累計
+    uint32_t pvd;   // 起動後にVDDがPVD閾値を下回った回数の累計
+    uint32_t rovr;  // 送る前に次の報告で上書きされた(送れなかった)R行の累計
+    uint8_t  nosig; // ゼロクロスパルスが一定時間来ていなければ1
+    // nosig=1のときだけ送る判定値(意味はPROTOCOL.mdのERR no_zerocross_signal)
+    uint32_t sc, th, oc, lco, hp;
+} FreqLinkStatus;
+
+size_t freqLinkBuildStatus(const FreqLinkStatus *st, char *buf, size_t bufLen);
 
 #ifdef __cplusplus
 }

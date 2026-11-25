@@ -24,6 +24,24 @@ class Frame:
 
 
 @dataclass(frozen=True)
+class Report:
+    """累計報告行 "R <seg> <n> <ts> <checksum>"(PROTOCOL.md「累計報告行」)"""
+    seg: int
+    n: int
+    ts: int
+
+
+@dataclass(frozen=True)
+class Status:
+    """状態行 "S <key>=<値> ... <checksum>"。読めたキーだけ入る(未知のキーは無視)"""
+    rej: Optional[int] = None
+    pvd: Optional[int] = None
+    nosig: int = 0
+    # nosig=1 のときの判定値(sc/th/oc/lco/hp)。全部読めたときだけ入る
+    diag: Optional[dict] = None
+
+
+@dataclass(frozen=True)
 class TcxoError:
     clock_hz: int
 
@@ -40,6 +58,8 @@ class Boot:
     icf: int
     target: int
     rst: str = ""
+    tick: Optional[int] = None  # TIM2のティック周波数(新しいファームだけが送る)
+    rep: Optional[int] = None   # REPORT_EVERY(新しいファームだけが送る)
 
 
 @dataclass(frozen=True)
@@ -48,7 +68,7 @@ class PvdLow:
     now: int = 0
 
 
-Line = Union[Frame, TcxoError, NoSignalError, Boot, PvdLow]
+Line = Union[Frame, Report, Status, TcxoError, NoSignalError, Boot, PvdLow]
 
 
 def _parse_uint(s: str, max_value: int = U32_MAX) -> Optional[int]:
@@ -90,6 +110,46 @@ def parse_frame(line: str) -> Optional[Frame]:
     if freq is None or samples is None or rejected is None:
         return None
     return Frame(freq, samples, rejected)
+
+
+def _checksum_ok(line: str, chk_token: str) -> bool:
+    """chk_tokenが行末のチェックサム欄で、その直前の空白までのXORと一致するか"""
+    chk = _parse_hex_byte(chk_token)
+    if chk is None:
+        return False
+    try:
+        return chk == checksum(line[: len(line) - 2])
+    except UnicodeEncodeError:
+        return False
+
+
+def parse_report(line: str) -> Optional[Report]:
+    """"R <seg> <n> <ts> <checksum>"。不正ならNone"""
+    parts = line.split(" ")
+    if len(parts) != 5 or parts[0] != "R" or not _checksum_ok(line, parts[4]):
+        return None
+    seg, n, ts = (_parse_uint(x) for x in parts[1:4])
+    if seg is None or n is None or ts is None:
+        return None
+    return Report(seg, n, ts)
+
+
+def parse_status(line: str) -> Optional[Status]:
+    """"S <key>=<値> ... <checksum>"。チェックサムが合わなければNone。値が数字でないキーは無かったことにする"""
+    parts = line.split(" ")
+    if len(parts) < 2 or parts[0] != "S" or not _checksum_ok(line, parts[-1]):
+        return None
+    kv = {}
+    for tok in parts[1:-1]:
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            u = _parse_uint(v)
+            if u is not None:
+                kv[k] = u
+    diag = None
+    if kv.get("nosig") == 1 and all(k in kv for k in ("sc", "th", "oc", "lco", "hp")):
+        diag = {k: kv[k] for k in ("sc", "th", "oc", "lco", "hp")}
+    return Status(kv.get("rej"), kv.get("pvd"), 1 if kv.get("nosig") == 1 else 0, diag)
 
 
 def _key_values(rest: str) -> dict:
@@ -150,12 +210,13 @@ def parse_boot(line: str) -> Optional[Boot]:
     target = _parse_uint(parts[3][len("target="):])
     if clk is None or icf is None or target is None:
         return None
-    rst = _key_values(" ".join(parts[4:])).get("rst", "")
-    return Boot(clk, icf, target, rst)
+    kv = _key_values(" ".join(parts[4:]))
+    return Boot(clk, icf, target, kv.get("rst", ""), _parse_uint(kv.get("tick", "")), _parse_uint(kv.get("rep", "")))
 
 
 def dispatch(line: str) -> Optional[Line]:
-    for parser in (parse_tcxo_error, parse_no_signal_error, parse_boot, parse_pvd_low, parse_frame):
+    for parser in (parse_report, parse_status, parse_tcxo_error, parse_no_signal_error, parse_boot, parse_pvd_low,
+                   parse_frame):
         r = parser(line)
         if r is not None:
             return r
@@ -164,8 +225,8 @@ def dispatch(line: str) -> Optional[Line]:
 
 # 改行が欠けて2行が連結された場合や、CH32V003の電源断時のゴミの直後にBOOT行が続いた場合に、
 # 行の途中から読み直すための既知プレフィックス(フレームは数字・空白・大文字16進だけなので、
-# これらが偶然フレームの中に現れることはない)
-_RESYNC_PREFIXES = ("ERR ", "BOOT ", "PVD ")
+# これらが偶然フレームの中に現れることはない。"R "/"S "は大文字のR/Sがフレームに無いことによる)
+_RESYNC_PREFIXES = ("ERR ", "BOOT ", "PVD ", "R ", "S ")
 _FRAME_CHARS = set("0123456789ABCDEF ")
 
 
@@ -221,6 +282,10 @@ class LinkStats:
     boot_target: int = 0
     boot_rst: str = ""
     pvd_total: int = 0
+    reports: int = 0  # 受け付けたR行(statusトピックのframesにはこれを入れる)
+    # S行のrej/pvdはCH32V003の起動後の累計。前回値との差を足していく(Noneは基準がまだ無い)
+    _rej_last: Optional[int] = field(default=None, repr=False)
+    _pvd_s_last: Optional[int] = field(default=None, repr=False)
     # 最初のPVD行のcntには、このプロセスの起動前の分も含まれる。二重に数えないよう、最初の1行は
     # 「1回増えた」とだけ数える(ESP8266と同じ)
     _pvd_last_cnt: Optional[int] = field(default=None, repr=False)
@@ -232,6 +297,21 @@ class LinkStats:
         if isinstance(p, Frame):
             self.frames += 1
             self.rejected_total += p.rejected_count
+        elif isinstance(p, Report):
+            self.reports += 1
+        elif isinstance(p, Status):
+            # 最初のS行は基準にするだけ(このプロセスの起動前の分を数えない)。値が減ったら
+            # BOOT行を取りこぼしたままCH32V003が再起動したとみなし、その値を丸ごと足す
+            if p.rej is not None:
+                if self._rej_last is not None:
+                    self.rejected_total += p.rej - self._rej_last if p.rej >= self._rej_last else p.rej
+                self._rej_last = p.rej
+            if p.pvd is not None:
+                if self._pvd_s_last is not None:
+                    self.pvd_total += p.pvd - self._pvd_s_last if p.pvd >= self._pvd_s_last else p.pvd
+                self._pvd_s_last = p.pvd
+            if p.nosig:
+                self.no_signal_errors += 1
         elif isinstance(p, TcxoError):
             self.tcxo_errors += 1
         elif isinstance(p, NoSignalError):
@@ -240,6 +320,8 @@ class LinkStats:
             self.boots += 1
             self.boot_clk, self.boot_icf, self.boot_target, self.boot_rst = p.clock_hz, p.icf, p.target, p.rst
             self._pvd_last_cnt = 0  # CH32V003が再起動したので、cntも0から数え直される
+            self._rej_last = 0
+            self._pvd_s_last = 0
         elif isinstance(p, PvdLow):
             if self._pvd_last_cnt is None:
                 self.pvd_total += 1

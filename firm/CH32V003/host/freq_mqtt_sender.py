@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""CH32V003の周波数フレームをUARTで受け取り、MQTTへpublishする(ESP8266の代わりにRaspberry Pi等で動かす)。
+"""CH32V003の周波数データをUARTで受け取り、MQTTへpublishする(ESP8266の代わりにRaspberry Pi等で動かす)。
 
 MQTTの取り決め(topic・payload・QoS・retain・status/errorトピック)はESP8266と同じ
-(../../ESP8266/CLAUDE.md「MQTT contract」)。フレームへのtの割り当ては slotter.py(ESP8266と同じ規則)。
+(../../ESP8266/CLAUDE.md「MQTT contract」)。
+CH32V003の送る形式は2種類あり、どちらも受け付ける(../PROTOCOL.md)。
+- 累計報告(R行、新しいファーム): このホストの実時刻の1秒ごとに区切って値を作る(windower.py)
+- 1秒フレーム(古いファーム): 届いたフレームにtを割り当てる(slotter.py、ESP8266と同じ規則)
 
     python3 freq_mqtt_sender.py -c config.toml
 
@@ -30,8 +33,9 @@ from typing import Deque, Dict, List, Optional, Tuple
 import paho.mqtt.client as mqtt
 import serial
 
-from freqlink import Boot, Frame, LinkStats, NoSignalError, TcxoError, decode_line
+from freqlink import Boot, Frame, LinkStats, NoSignalError, Report, Status, TcxoError, decode_line
 from slotter import FrameSlotter
+from windower import SecondWindower
 
 log = logging.getLogger("freq_mqtt_sender")
 
@@ -116,18 +120,24 @@ def mono_to_real(mono: float) -> float:
 # ---------------------------------------------------------------- シリアル受信
 
 class SerialReader(threading.Thread):
-    """1行ずつ読んで解釈し、フレームは(届いた時刻, Frame)として溜める。USBが抜けたら開き直す"""
+    """1行ずつ読んで解釈する。USBが抜けたら開き直す。
+
+    フレームは(届いた時刻, Frame)として溜め、累計報告は届いた時刻と一緒に windower へ渡す。
+    windower はこのスレッドと tick のスレッドの両方から触るので、self.lock の中だけで使う。
+    """
 
     def __init__(self, cfg: Config, stats: LinkStats, stop: threading.Event):
         super().__init__(name="serial", daemon=True)
         self.cfg, self.stats, self.stop = cfg, stats, stop
         self.lock = threading.Lock()
+        self.windower = SecondWindower()
         self.frames: Deque[Tuple[float, Frame]] = collections.deque()
         self.boots: Deque[Tuple[float, Boot]] = collections.deque()
         self.last_frame_mono = 0.0
         self.last_tcxo: Optional[Tuple[float, TcxoError]] = None
         self.last_nosig: Optional[Tuple[float, NoSignalError]] = None
         self._failing = False
+        self.raw_log = None  # 試験用: 受け取った行をそのまま書き出すファイル(--raw-log)
 
     def run(self) -> None:
         while not self.stop.is_set():
@@ -162,15 +172,25 @@ class SerialReader(threading.Thread):
                 port.close()
 
     def _handle(self, raw: bytes, mono: float) -> None:
+        if self.raw_log:
+            self.raw_log.write("%.4f %s\n" % (mono, raw.rstrip(b"\r").decode("ascii", "replace")))
+            self.raw_log.flush()
         res = decode_line(raw)
         with self.lock:
             self.stats.account(res)
             p = res.parsed
-            if isinstance(p, Frame):
+            if isinstance(p, Report):
+                self.windower.add(p, mono)
+                self.last_frame_mono = mono
+            elif isinstance(p, Status):
+                if p.nosig:
+                    self.last_nosig = (mono, NoSignalError(p.diag))
+            elif isinstance(p, Frame):
                 self.frames.append((mono, p))
                 self.last_frame_mono = mono
             elif isinstance(p, Boot):
                 self.boots.append((mono, p))
+                self.windower.on_boot(p.tick)
             elif isinstance(p, TcxoError):
                 self.last_tcxo = (mono, p)
             elif isinstance(p, NoSignalError):
@@ -246,9 +266,9 @@ class Uplink:
         self.client.disconnect()
         self.client.loop_stop()
 
-    def push(self, t: int, frame: Frame) -> None:
+    def push(self, t: int, freq: str) -> None:
         with self.lock:
-            self.samples.append(Sample(t, frame.freq_str()))
+            self.samples.append(Sample(t, freq))
             while len(self.samples) > self.cfg.queue_max:
                 self.samples.popleft()
                 self.queue_dropped += 1
@@ -367,15 +387,30 @@ class Sender:
         for sec in range(start, now + 1):
             frames = self.reader.take_frames_until(sec)
             for t, frame in self.slotter.push(sec, frames):
-                self.uplink.push(t, frame)
+                self.uplink.push(t, frame.freq_str())
         self.last_tick = now
+        r = self.reader
+        with r.lock:
+            out = r.windower.emit(now_real() - time.monotonic(), now_real())
+            ws = r.windower.stats
+        for t, fx in out:
+            self.uplink.push(t, "%d.%04d" % (fx // 10000, fx % 10000))
         self._aux(now)
         if log.isEnabledFor(logging.DEBUG) or now % 60 == 0:
             st, ss = self.stats, self.slotter.stats
+            if st.reports:
+                # 累計報告: wOut=出した秒、wNoB=区切りにできる報告が無かった秒、wSeg=区間が変わって出さなかった秒、
+                # wTail=区切りの報告が信号断の直前だったので出さなかった秒、wOffR=時刻の対応づけをやり直した回数
+                # wEdge=区切りの報告のパルスがずれていた秒、wHead=区切りの報告が区間の最初で確かめられなかった秒
+                detail = "reports=%d wOut=%d wNoB=%d wSeg=%d wTail=%d wEdge=%d wHead=%d wOffR=%d" % (
+                    st.reports, ws.emitted, ws.no_boundary, ws.seg_break, ws.tail_drop, ws.bad_edge, ws.seg_head,
+                    ws.offset_reset)
+            else:
+                detail = "frames=%d fEmpty=%d fBack=%d fPend=%d fDrop=%d fStuck=%d" % (
+                    st.frames, ss.empty_sec, ss.backfilled, ss.pending_used, ss.dropped, ss.stuck_dropped)
             log.log(logging.INFO if now % 60 == 0 else logging.DEBUG,
-                    "t=%d frames=%d lerr=%d rej=%d boot=%d pvd=%d fEmpty=%d fBack=%d fPend=%d fDrop=%d fStuck=%d "
-                    "q=%d qDrop=%d mqtt=%s", now, st.frames, st.line_errors, st.rejected_total, st.boots, st.pvd_total,
-                    ss.empty_sec, ss.backfilled, ss.pending_used, ss.dropped, ss.stuck_dropped,
+                    "t=%d %s lerr=%d rej=%d nosig=%d boot=%d pvd=%d q=%d qDrop=%d mqtt=%s", now, detail,
+                    st.line_errors, st.rejected_total, st.no_signal_errors, st.boots, st.pvd_total,
                     self.uplink.queue_length(), self.uplink.queue_dropped, self.uplink.connected)
 
     def _aux(self, now: int) -> None:
@@ -388,7 +423,7 @@ class Sender:
                 self.pending_boot = (math.ceil(mono_to_real(mono)), b)
             last_frame, tcxo, nosig = r.last_frame_mono, r.last_tcxo, r.last_nosig
             st = self.stats
-            status = {"t": now, "up": int(time.monotonic() - self.started_mono), "frames": st.frames,
+            status = {"t": now, "up": int(time.monotonic() - self.started_mono), "frames": st.frames + st.reports,
                       "lerr": st.line_errors, "uovf": 0, "uerr": 0, "rej": st.rejected_total,
                       "tcxo": st.tcxo_errors, "nosig": st.no_signal_errors, "boot": st.boots, "clk": st.boot_clk,
                       "icf": st.boot_icf, "target": st.boot_target, "rst": st.boot_rst, "pvd": st.pvd_total}
@@ -433,6 +468,7 @@ def main() -> None:
                     help="NTPの同期を確かめない(timedatectlの無い環境での試験用)")
     ap.add_argument("--clock-offset", type=float, default=0.0,
                     help="試験用: このホストの時計に足す秒数(時計がずれているWindows等で、実時刻に合わせて比べるとき)")
+    ap.add_argument("--raw-log", help="試験用: CH32V003から受け取った行を、届いた時刻(単調時計)と一緒にこのファイルへ書き出す")
     ap.add_argument("-v", "--verbose", action="store_true", help="毎秒の状態を出す")
     a = ap.parse_args()
     global CLOCK_OFFSET
@@ -442,6 +478,8 @@ def main() -> None:
     logging.getLogger("paho").setLevel(logging.WARNING)
 
     sender = Sender(load_config(a.config), a.assume_synced)
+    if a.raw_log:
+        sender.reader.raw_log = open(a.raw_log, "a", encoding="ascii", errors="replace")
     signal.signal(signal.SIGTERM, lambda *_: sender.stop.set())
     try:
         sender.run()

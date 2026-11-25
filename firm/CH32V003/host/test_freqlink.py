@@ -108,5 +108,60 @@ class LinkStatsTest(unittest.TestCase):
         self.assertEqual((st.no_signal_errors, st.tcxo_errors), (1, 1))
 
 
+
+def _with_chk(body: str) -> bytes:
+    """body(末尾の空白込み)にチェックサムを付けた行"""
+    from freqlink import checksum
+    return (body + "%02X" % checksum(body)).encode()
+
+
+class ReportStatusTest(unittest.TestCase):
+    def test_report(self):
+        from freqlink import Report
+        r = decode_line(_with_chk("R 3 120 4294967295 "))
+        self.assertEqual(r.parsed, Report(3, 120, 4294967295))
+        self.assertFalse(r.rejected)
+
+    def test_report_bad_checksum_or_fields(self):
+        good = _with_chk("R 3 120 99 ")
+        bad = good[:-1] + (b"0" if good[-1:] != b"0" else b"1")
+        self.assertIsNone(decode_line(bad).parsed)
+        self.assertIsNone(decode_line(_with_chk("R 3 120 ")).parsed)      # 欄が足りない
+        self.assertIsNone(decode_line(_with_chk("R 3 x 99 ")).parsed)     # 数字でない
+        self.assertIsNone(decode_line(_with_chk("R 3 1 4294967296 ")).parsed)  # uint32を超える
+
+    def test_status(self):
+        from freqlink import Status
+        r = decode_line(_with_chk("S rej=5 pvd=2 nosig=0 "))
+        self.assertEqual(r.parsed, Status(5, 2, 0, None))
+        r = decode_line(_with_chk("S rej=5 pvd=2 nosig=1 sc=120 th=114 oc=999 lco=879 hp=1 future=7 "))
+        self.assertEqual(r.parsed.nosig, 1)
+        self.assertEqual(r.parsed.diag, {"sc": 120, "th": 114, "oc": 999, "lco": 879, "hp": 1})
+        self.assertIsNone(decode_line(b"S rej=5 pvd=2 nosig=0 00").parsed)  # チェックサム不一致
+
+    def test_resync_to_report(self):
+        from freqlink import Report
+        r = decode_line(b"\xff\x00garb" + _with_chk("R 1 6 1000 "))
+        self.assertEqual(r.parsed, Report(1, 6, 1000))
+        self.assertTrue(r.rejected)
+
+    def test_boot_tick_rep(self):
+        r = decode_line(b"BOOT clk=12000000 icf=15 target=0 gate=1000 rst=por tick=1500000 rep=6")
+        self.assertEqual((r.parsed.tick, r.parsed.rep, r.parsed.rst), (1500000, 6, "por"))
+
+    def test_status_accumulation(self):
+        st = LinkStats()
+        for raw in [_with_chk("S rej=100 pvd=3 nosig=0 "), _with_chk("S rej=104 pvd=3 nosig=0 "),
+                    _with_chk("S rej=110 pvd=5 nosig=1 "), b"BOOT clk=12000000 icf=15 target=0 rst=por",
+                    _with_chk("S rej=2 pvd=1 nosig=0 "), _with_chk("S rej=1 pvd=0 nosig=0 "),
+                    _with_chk("R 1 0 5 ")]:
+            st.account(decode_line(raw))
+        # 最初のS行は基準だけ。+4、+6(pvd+2)、BOOT後は0から(+2, pvd+1)、減った(取りこぼした再起動)ので+1
+        self.assertEqual(st.rejected_total, 4 + 6 + 2 + 1)
+        self.assertEqual(st.pvd_total, 2 + 1 + 0)
+        self.assertEqual(st.no_signal_errors, 1)
+        self.assertEqual(st.reports, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
