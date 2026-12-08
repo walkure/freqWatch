@@ -162,6 +162,51 @@ class ReportStatusTest(unittest.TestCase):
         self.assertEqual(st.no_signal_errors, 1)
         self.assertEqual(st.reports, 1)
 
+    def test_status_low_width(self):
+        r = decode_line(_with_chk("S rej=0 pvd=0 rovr=0 nosig=0 lwn=58 lws=644670 lwmin=11100 lwmax=11130 lwx=3 "))
+        self.assertEqual((r.parsed.lw, r.parsed.lwx), ((58, 644670, 11100, 11130), 3))
+        # 欠けている・lwn=0なら幅は無し。lwxが無ければ0
+        r = decode_line(_with_chk("S rej=0 pvd=0 rovr=0 nosig=0 lwn=58 lws=644670 "))
+        self.assertEqual((r.parsed.lw, r.parsed.lwx), (None, 0))
+        r = decode_line(_with_chk("S rej=0 pvd=0 nosig=1 lwn=0 lws=0 lwmin=0 lwmax=0 "))
+        self.assertIsNone(r.parsed.lw)
+
+    def test_low_width_accumulation(self):
+        st = LinkStats()
+        for raw in [_with_chk("S rej=0 pvd=0 nosig=0 lwn=58 lws=634000 lwmin=10930 lwmax=10950 lwx=5 "),
+                    _with_chk("S rej=0 pvd=0 nosig=0 lwn=57 lws=623000 lwmin=10920 lwmax=10960 lwx=7 "),
+                    b"BOOT clk=12000000 icf=15 target=0 rst=por",
+                    _with_chk("S rej=0 pvd=0 nosig=0 lwn=58 lws=634100 lwmin=10940 lwmax=10955 lwx=1 ")]:
+            st.account(decode_line(raw))
+        self.assertEqual(st.take_low_width(), (58 + 57 + 58, 634000 + 623000 + 634100, 10920, 10960))
+        self.assertEqual(st.take_low_width(), (0, 0, 0, 0))  # 取り出したら0に戻る
+        # lwx: 最初の5は基準だけ、+2、BOOT後は0から+1
+        self.assertEqual(st.lw_excluded_total, 2 + 1)
+        st.put_back_low_width(10, 100000, 9000, 11000)
+        self.assertEqual(st.take_low_width(), (10, 100000, 9000, 11000))
+
+    def test_status_edge_judge(self):
+        r = decode_line(_with_chk("S rej=0 pvd=0 rovr=0 nosig=0 ej=2 emax=263 eth=24 "))
+        self.assertEqual(r.parsed.ej, (2, 263, 24))
+        # 学習中(eth=0)・欠けていれば無し
+        self.assertIsNone(decode_line(_with_chk("S rej=0 pvd=0 nosig=0 ej=0 emax=5 eth=0 ")).parsed.ej)
+        self.assertIsNone(decode_line(_with_chk("S rej=0 pvd=0 nosig=0 ej=1 eth=24 ")).parsed.ej)
+        r = decode_line(_with_chk("S rej=0 pvd=0 nosig=0 ej=2 emax=263 eth=24 ejl=1 elw=290 "))
+        self.assertEqual((r.parsed.ej, r.parsed.ejl), ((2, 263, 24), (1, 290)))
+
+    def test_edge_judge_accumulation(self):
+        st = LinkStats()
+        for raw in [_with_chk("S rej=0 pvd=0 nosig=0 ej=5 emax=10 eth=24 "),
+                    _with_chk("S rej=0 pvd=0 nosig=0 ej=7 emax=263 eth=24 "),
+                    b"BOOT clk=12000000 icf=15 target=0 rst=por",
+                    _with_chk("S rej=0 pvd=0 nosig=0 "),  # 学習中
+                    _with_chk("S rej=0 pvd=0 nosig=0 ej=1 emax=30 eth=16 ")]:
+            st.account(decode_line(raw))
+        # 最初の5は基準だけ、+2、BOOT後は0から+1
+        self.assertEqual(st.edge_jump_total, 2 + 1)
+        self.assertEqual(st.take_edge_judge(), (263, 16))
+        self.assertEqual(st.take_edge_judge(), (0, 16))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -138,6 +138,7 @@ class SerialReader(threading.Thread):
         self.last_nosig: Optional[Tuple[float, NoSignalError]] = None
         self._failing = False
         self.raw_log = None  # 試験用: 受け取った行をそのまま書き出すファイル(--raw-log)
+        self.raw_log_real = False  # Trueなら単調時計の代わりに実時刻(エポック秒)を書く(--raw-log-clock real)
 
     def run(self) -> None:
         while not self.stop.is_set():
@@ -173,7 +174,8 @@ class SerialReader(threading.Thread):
 
     def _handle(self, raw: bytes, mono: float) -> None:
         if self.raw_log:
-            self.raw_log.write("%.4f %s\n" % (mono, raw.rstrip(b"\r").decode("ascii", "replace")))
+            stamp = time.time() if self.raw_log_real else mono
+            self.raw_log.write("%.4f %s\n" % (stamp, raw.rstrip(b"\r").decode("ascii", "replace")))
             self.raw_log.flush()
         res = decode_line(raw)
         with self.lock:
@@ -341,6 +343,7 @@ class Sender:
         self.synced = assume_synced or not cfg.require_ntp_sync
         self.started_mono = time.monotonic()
         self.last_tick = 0
+        self.last_fx = 0  # 直近に出した1秒の値(freq_x10000)。0は未定
         self.pending_boot: Optional[Tuple[int, Boot]] = None  # 送れるまで毎秒再試行する(実時刻, BOOT行)
         self.next_status_mono = 0.0
 
@@ -395,16 +398,19 @@ class Sender:
             ws = r.windower.stats
         for t, fx in out:
             self.uplink.push(t, "%d.%04d" % (fx // 10000, fx % 10000))
+        if out:
+            self.last_fx = out[-1][1]  # statusのlwd(Lowの幅÷周期)に使う直近の周波数
         self._aux(now)
         if log.isEnabledFor(logging.DEBUG) or now % 60 == 0:
             st, ss = self.stats, self.slotter.stats
             if st.reports:
                 # 累計報告: wOut=出した秒、wNoB=区切りにできる報告が無かった秒、wSeg=区間が変わって出さなかった秒、
                 # wTail=区切りの報告が信号断の直前だったので出さなかった秒、wOffR=時刻の対応づけをやり直した回数
-                # wEdge=区切りの報告のパルスがずれていた秒、wHead=区切りの報告が区間の最初で確かめられなかった秒
-                detail = "reports=%d wOut=%d wNoB=%d wSeg=%d wTail=%d wEdge=%d wHead=%d wOffR=%d" % (
+                # wEdge=区切りから区切りまでの長さが周期数と合わなかった秒、wHead=区切りの報告が区間の最初で確かめられなかった秒
+                # wBnd=前後の報告と比べてずれていた区切り、wBndS=端の区切りがずれていた秒(--drop-shifted-boundaryなら出さなかった秒)
+                detail = "reports=%d wOut=%d wNoB=%d wSeg=%d wTail=%d wEdge=%d wHead=%d wOffR=%d wBnd=%d wBndS=%d" % (
                     st.reports, ws.emitted, ws.no_boundary, ws.seg_break, ws.tail_drop, ws.bad_edge, ws.seg_head,
-                    ws.offset_reset)
+                    ws.offset_reset, ws.bound_shift, ws.bound_shift_sec)
             else:
                 detail = "frames=%d fEmpty=%d fBack=%d fPend=%d fDrop=%d fStuck=%d" % (
                     st.frames, ss.empty_sec, ss.backfilled, ss.pending_used, ss.dropped, ss.stuck_dropped)
@@ -436,8 +442,33 @@ class Sender:
             if self.uplink.publish_json("error", obj, retain=False):
                 self.pending_boot = None
 
-        if time.monotonic() >= self.next_status_mono and self.uplink.publish_json("status", status, retain=True):
-            self.next_status_mono = time.monotonic() + self.cfg.status_interval
+        if time.monotonic() >= self.next_status_mono:
+            # Lowの幅(ESP8266のstatusと同じ項目・単位)。送れなかった分は次のstatusへ持ち越す
+            with r.lock:
+                lw_n, lw_sum, lw_min, lw_max = st.take_low_width()
+                tick_hz = r.windower.tick_hz
+                status["lwx"] = st.lw_excluded_total
+                ej_max, ej_th = st.take_edge_judge()
+                ej_total = st.edge_jump_total
+                ejl_total, elw_max = st.edge_jump_lw_total, st.take_edge_low_width()
+            status["lwn"] = lw_n
+            if lw_n > 0 and tick_hz > 0:
+                status["lw"] = round(lw_sum / lw_n * 1e6 / tick_hz)
+                status["lwmin"] = lw_min * 1000000 // tick_hz
+                status["lwmax"] = lw_max * 1000000 // tick_hz
+                status["lwd"] = round(lw_sum / lw_n / tick_hz * self.last_fx) if self.last_fx else 0
+            # エッジのずれの判定(PROTOCOL.md): ej=起動後の累計、emax/eth=µs。しきい値が届いてからだけ
+            if ej_th > 0 and tick_hz > 0:
+                status["ej"] = ej_total
+                status["emax"] = round(ej_max * 1e6 / tick_hz, 1)
+                status["eth"] = round(ej_th * 1e6 / tick_hz, 1)
+                status["ejl"] = ejl_total
+                status["elw"] = round(elw_max * 1e6 / tick_hz, 1)
+            if self.uplink.publish_json("status", status, retain=True):
+                self.next_status_mono = time.monotonic() + self.cfg.status_interval
+            elif lw_n > 0:
+                with r.lock:
+                    st.put_back_low_width(lw_n, lw_sum, lw_min, lw_max)
 
         # 周波数が来ていない間だけ、CH32V003が知らせてきた原因を送る
         mono = time.monotonic()
@@ -469,6 +500,10 @@ def main() -> None:
     ap.add_argument("--clock-offset", type=float, default=0.0,
                     help="試験用: このホストの時計に足す秒数(時計がずれているWindows等で、実時刻に合わせて比べるとき)")
     ap.add_argument("--raw-log", help="試験用: CH32V003から受け取った行を、届いた時刻(単調時計)と一緒にこのファイルへ書き出す")
+    ap.add_argument("--raw-log-clock", choices=("mono", "real"), default="mono",
+                    help="--raw-logに書く時刻: mono=単調時計(既定)、real=実時刻(エポック秒。ESP8266のUartTapの記録と突き合わせる用)")
+    ap.add_argument("--drop-shifted-boundary", action="store_true",
+                    help="区切りの報告が前後の報告と比べてずれていたら、その区切りを端に持つ秒を送らない(既定は数えるだけ。windower.py)")
     ap.add_argument("-v", "--verbose", action="store_true", help="毎秒の状態を出す")
     a = ap.parse_args()
     global CLOCK_OFFSET
@@ -478,8 +513,10 @@ def main() -> None:
     logging.getLogger("paho").setLevel(logging.WARNING)
 
     sender = Sender(load_config(a.config), a.assume_synced)
+    sender.reader.windower.drop_shifted_boundary = a.drop_shifted_boundary
     if a.raw_log:
         sender.reader.raw_log = open(a.raw_log, "a", encoding="ascii", errors="replace")
+        sender.reader.raw_log_real = a.raw_log_clock == "real"
     signal.signal(signal.SIGTERM, lambda *_: sender.stop.set())
     try:
         sender.run()

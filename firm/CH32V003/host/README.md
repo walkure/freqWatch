@@ -84,6 +84,8 @@ sudoedit /opt/freq-sender/config.toml
 
 時計は NTP で合わせておきます。Raspberry Pi OS では `systemd-timesyncd` が既定で動いています。`timedatectl` で `System clock synchronized: yes` になることを確かめます。
 
+周波数の値は CH32V003 の TCXO だけで決まりますが、どの 1 秒の値か(`t`)はこのホストの時計で区切ります。時計がずれていると、周波数が速く変わるときに「変化の速さ×ずれ」だけ値がずれて見えます。2026-12-05 に NTP の合っていない Windows PC(約 0.46 秒進み)で動かしたときは、ESP8266 との差の標準偏差が 0.0013 Hz、NTP 同期した Linux へ移すと 0.0003 Hz になりました(`../BRINGUP_LOG.md` 7.3 節)。
+
 ## 設定(`config.toml`)
 
 `config.example.toml` に説明があります。主な項目は次のとおりです。
@@ -128,7 +130,7 @@ journalctl -u freq-mqtt-sender -f
 ログには、60秒ごとに次のような状態の行が出ます(累計報告の場合。旧形式では `reports`〜`wOffR` の代わりに `frames` と `fEmpty`〜`fStuck` が出ます)。
 
 ```text
-t=1795616940 reports=3798 wOut=368 wNoB=17 wSeg=3 wTail=6 wEdge=0 wHead=4 wOffR=0 lerr=0 rej=15 nosig=7 boot=0 pvd=0 q=2 qDrop=0 mqtt=True
+t=1795616940 reports=3798 wOut=368 wNoB=17 wSeg=3 wTail=6 wEdge=0 wHead=4 wOffR=0 wBnd=0 wBndS=0 lerr=0 rej=15 nosig=7 boot=0 pvd=0 q=2 qDrop=0 mqtt=True
 ```
 
 | 項目 | 内容 |
@@ -136,7 +138,8 @@ t=1795616940 reports=3798 wOut=368 wNoB=17 wSeg=3 wTail=6 wEdge=0 wHead=4 wOffR=
 | `reports` | 受け取った `R` 行の数 |
 | `wOut` | 値を出した秒 |
 | `wNoB`, `wSeg` | 出さなかった秒: 区切りにできる報告が無かった(信号断)、区切りの区間が前の区切りと違った |
-| `wTail`, `wHead`, `wEdge` | 出さなかった秒: 区切りの報告が区間の最後、区間の最初、前後と比べてずれていた(`../PROTOCOL.md`「抜き差し・瞬断への対策」) |
+| `wTail`, `wHead`, `wEdge` | 出さなかった秒: 区切りの報告が区間の最後、区間の最初、区切りから区切りまでの長さが周期数と合わなかった(`../PROTOCOL.md`「抜き差し・瞬断への対策」) |
+| `wBnd`, `wBndS` | 区切りの報告が前後の報告と比べてずれていた数と、そのずれた区切りを端に持つ秒の数。既定では数えるだけで値は出す。`--drop-shifted-boundary` を付けると `wBndS` の秒は出さない(`../PROTOCOL.md`「区切りの前後比較」) |
 | `wOffR` | 報告の時刻とこのホストの時計の対応づけをやり直した回数(CH32V003 の再起動や長い断) |
 | `lerr`, `rej`, `nosig`, `boot`, `pvd` | 解釈できなかった行、ノイズとして棄却したパルスの累計、無信号を受けた回数、BOOT 行の数、PVD(電圧低下)の累計。status トピックと同じ |
 | `frames`, `fEmpty`, `fBack`, `fPend`, `fDrop`, `fStuck` | 旧形式: 受け取ったフレーム数と時刻の割り当ての統計。ESP8266 のシリアル出力と同じ意味 |
@@ -150,7 +153,7 @@ python3 -m unittest -v
 ```
 
 `freqlink.py` のテストは、CH32V003(`../test`)と ESP8266(`../../ESP8266/test`)のテストと同じ値を使います。
-`windower.py` のテストは、報告を作って、毎秒ちょうど1件出ること、信号断・ずれたエッジ・処理の停止・`ts` の一周・再起動を扱えることを確かめます。
+`windower.py` のテストは、報告を作って、毎秒ちょうど1件出ること、信号断・ずれたエッジ・処理の停止・`ts` の一周・再起動を扱えること、区切りの前後比較(`wBnd`)がキャプチャの刻みの揺れや周波数の変化では反応せず、区切りのずれだけを数えることを確かめます。
 `slotter.py` のテストは、ESP8266 の保留の処理を直したときのシミュレーションと同じ到着パターンです。
 
 ### 開発用のオプション
@@ -159,7 +162,9 @@ python3 -m unittest -v
 |---|---|
 | `--assume-synced` | NTP 同期を確かめない(`timedatectl` の無い環境用) |
 | `--clock-offset 秒` | このホストの時計に足す秒数。時計が NTP からずれている PC で、ESP8266 と `t` を比べるときに使う |
-| `--raw-log ファイル` | CH32V003 から受け取った行を、届いた時刻(単調増加の時計)と一緒に書き出す。区切りの調査用 |
+| `--raw-log ファイル` | CH32V003 から受け取った行を、届いた時刻(単調増加の時計)と一緒に書き出す。区切りの調査用。後から `windower.py` に通し直して、判定やしきい値を変えた結果を確かめられる |
+| `--raw-log-clock real` | `--raw-log` に書く時刻を実時刻(エポック秒)にする。ESP8266 の UartTap の記録や MQTT の記録と突き合わせるとき用 |
+| `--drop-shifted-boundary` | 区切りの前後比較(`wBnd`)でずれていた区切りを端に持つ秒を送らない。既定は数えるだけ |
 
 ## 確認したこと
 

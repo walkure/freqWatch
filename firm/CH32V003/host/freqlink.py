@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Optional, Union
+from typing import Optional, Tuple, Union
 
 U32_MAX = 0xFFFFFFFF
 
@@ -39,6 +39,16 @@ class Status:
     nosig: int = 0
     # nosig=1 のときの判定値(sc/th/oc/lco/hp)。全部読めたときだけ入る
     diag: Optional[dict] = None
+    # 入力がLowだった幅(前回のS行からの分、TIM2のティック): (lwn, lws, lwmin, lwmax)。
+    # 4つとも読めてlwn>0のときだけ入る。PC817のCTRの劣化を見るためのもの(PROTOCOL.md)
+    lw: Optional[Tuple[int, int, int, int]] = None
+    lwx: int = 0  # CH32V003起動後に幅を測れなかった周期の累計(S行に無ければ0)
+    # エッジのずれの判定: (ej, emax, eth)。ethが読めて>0(ばらつきを学習済み)のときだけ入る。
+    # ej=CH32V003起動後にずれと判定した周期の累計、emax=前回のS行からの最大の差、eth=しきい値(ティック)
+    ej: Optional[Tuple[int, int, int]] = None
+    # (ejl, elw): ずれと判定した周期のうちLowの幅も縮んでいた数の累計と、その周期の幅と平均の差の最大(ティック)。
+    # ejと一緒に送られる(無ければNone)
+    ejl: Optional[Tuple[int, int]] = None
 
 
 @dataclass(frozen=True)
@@ -149,7 +159,15 @@ def parse_status(line: str) -> Optional[Status]:
     diag = None
     if kv.get("nosig") == 1 and all(k in kv for k in ("sc", "th", "oc", "lco", "hp")):
         diag = {k: kv[k] for k in ("sc", "th", "oc", "lco", "hp")}
-    return Status(kv.get("rej"), kv.get("pvd"), 1 if kv.get("nosig") == 1 else 0, diag)
+    lw = None
+    if all(k in kv for k in ("lwn", "lws", "lwmin", "lwmax")) and kv["lwn"] > 0:
+        lw = (kv["lwn"], kv["lws"], kv["lwmin"], kv["lwmax"])
+    ej = None
+    if all(k in kv for k in ("ej", "emax", "eth")) and kv["eth"] > 0:
+        ej = (kv["ej"], kv["emax"], kv["eth"])
+    ejl = (kv["ejl"], kv["elw"]) if ej is not None and "ejl" in kv and "elw" in kv else None
+    return Status(kv.get("rej"), kv.get("pvd"), 1 if kv.get("nosig") == 1 else 0, diag, lw, kv.get("lwx", 0), ej,
+                  ejl)
 
 
 def _key_values(rest: str) -> dict:
@@ -289,6 +307,49 @@ class LinkStats:
     # 最初のPVD行のcntには、このプロセスの起動前の分も含まれる。二重に数えないよう、最初の1行は
     # 「1回増えた」とだけ数える(ESP8266と同じ)
     _pvd_last_cnt: Optional[int] = field(default=None, repr=False)
+    # Lowの幅: take_low_width()で取り出すまで積算する。lwxはrejと同じく増分を足す
+    lw_excluded_total: int = 0
+    _lw_n: int = field(default=0, repr=False)
+    _lw_sum: int = field(default=0, repr=False)
+    _lw_min: int = field(default=0, repr=False)
+    _lw_max: int = field(default=0, repr=False)
+    _lwx_last: Optional[int] = field(default=None, repr=False)
+    # エッジのずれ: ejはrejと同じく増分を足す。emaxはtake_edge_judge()で取り出すまでの最大、ethは直近の値
+    edge_jump_total: int = 0
+    _ej_last: Optional[int] = field(default=None, repr=False)
+    _ej_max: int = field(default=0, repr=False)
+    _ej_th: int = field(default=0, repr=False)
+    edge_jump_lw_total: int = 0  # ejl(ずれのうちLowの幅も縮んでいたもの)の増分の積算
+    _ejl_last: Optional[int] = field(default=None, repr=False)
+    _elw_max: int = field(default=0, repr=False)
+
+    def take_edge_judge(self) -> Tuple[int, int]:
+        """前回呼んでからの最大の差と、直近のしきい値(ティック、0=まだ届いていない)を返す。最大は0に戻す"""
+        r = (self._ej_max, self._ej_th)
+        self._ej_max = 0
+        return r
+
+    def take_edge_low_width(self) -> int:
+        """前回呼んでからの、ずれと判定した周期のLowの幅と平均の差の最大(ティック)を返して0に戻す"""
+        r = self._elw_max
+        self._elw_max = 0
+        return r
+
+    def take_low_width(self) -> Tuple[int, int, int, int]:
+        """前回呼んでからの (n, sum, min, max)(ティック)を返して0に戻す。statusを送るたびに1回呼ぶ"""
+        r = (self._lw_n, self._lw_sum, self._lw_min, self._lw_max)
+        self._lw_n = self._lw_sum = self._lw_min = self._lw_max = 0
+        return r
+
+    def put_back_low_width(self, n: int, sm: int, mn: int, mx: int) -> None:
+        """送れなかった集計を戻す(次のstatusでまとめて送る)"""
+        if n <= 0:
+            return
+        if self._lw_n == 0 or mn < self._lw_min:
+            self._lw_min = mn
+        self._lw_max = max(self._lw_max, mx)
+        self._lw_n += n
+        self._lw_sum += sm
 
     def account(self, res: LineResult) -> None:
         if res.rejected:
@@ -310,6 +371,29 @@ class LinkStats:
                 if self._pvd_s_last is not None:
                     self.pvd_total += p.pvd - self._pvd_s_last if p.pvd >= self._pvd_s_last else p.pvd
                 self._pvd_s_last = p.pvd
+            if p.lw is not None:
+                n, sm, mn, mx = p.lw
+                if self._lw_n == 0 or mn < self._lw_min:
+                    self._lw_min = mn
+                self._lw_max = max(self._lw_max, mx)
+                self._lw_n += n
+                self._lw_sum += sm
+            if self._lwx_last is not None:
+                self.lw_excluded_total += p.lwx - self._lwx_last if p.lwx >= self._lwx_last else p.lwx
+            self._lwx_last = p.lwx
+            if p.ej is not None:
+                ej, emax, eth = p.ej
+                if self._ej_last is not None:
+                    self.edge_jump_total += ej - self._ej_last if ej >= self._ej_last else ej
+                self._ej_last = ej
+                self._ej_max = max(self._ej_max, emax)
+                self._ej_th = eth
+            if p.ejl is not None:
+                ejl, elw = p.ejl
+                if self._ejl_last is not None:
+                    self.edge_jump_lw_total += ejl - self._ejl_last if ejl >= self._ejl_last else ejl
+                self._ejl_last = ejl
+                self._elw_max = max(self._elw_max, elw)
             if p.nosig:
                 self.no_signal_errors += 1
         elif isinstance(p, TcxoError):
@@ -322,6 +406,10 @@ class LinkStats:
             self._pvd_last_cnt = 0  # CH32V003が再起動したので、cntも0から数え直される
             self._rej_last = 0
             self._pvd_s_last = 0
+            self._lwx_last = 0
+            self._ej_last = 0
+            self._ej_th = 0
+            self._ejl_last = 0
         elif isinstance(p, PvdLow):
             if self._pvd_last_cnt is None:
                 self.pvd_total += 1

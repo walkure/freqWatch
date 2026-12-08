@@ -14,8 +14,9 @@ TICK = 1_500_000
 
 
 def make_reports(freq=60.0, t0=100.3, dur=30.0, every=6, ts0=123456, gaps=(), lat=0.004, jitter=0.002, seed=1,
-                 seg_on_gap=True):
-    """真の時刻tで来るエッジから、6周期ごとの報告(到着時刻, Report)を作る。gaps中はエッジ無し"""
+                 seg_on_gap=True, chirp=0.0):
+    """真の時刻tで来るエッジから、6周期ごとの報告(到着時刻, Report)を作る。gaps中はエッジ無し。
+    chirp(Hz/秒)を与えると、周波数が freq から一定の速さで変わっていく"""
     rnd = random.Random(seed)
     out = []
     seg, n = 1, 0
@@ -35,7 +36,10 @@ def make_reports(freq=60.0, t0=100.3, dur=30.0, every=6, ts0=123456, gaps=(), la
                 ts = (ts0 + round((t - t0) * TICK)) & 0xFFFFFFFF
                 out.append((t + lat + rnd.uniform(0, jitter), Report(seg, n, ts), t))
         k += 1
-        t = t0 + k / freq
+        if chirp:
+            t += 1.0 / (freq + chirp * (t - t0))
+        else:
+            t = t0 + k / freq
     return out
 
 
@@ -179,11 +183,41 @@ class WindowerTest(unittest.TestCase):
         out = dict(run(w, reps, end=121))
         self.assertNotIn(110, out)
         self.assertNotIn(111, out)
-        self.assertEqual(w.stats.bad_edge, 1)
+        self.assertEqual(w.stats.bad_edge, 2)
         for sec, fx in out.items():
             self.assertEqual(fx, 600000, sec)
         self.assertIn(109, out)
         self.assertIn(112, out)
+
+    def test_run_of_shifted_reports_is_not_used(self):
+        # ずれた報告が3つ続いた(50Hz地域で実測した形: 余計なパルスを有効エッジにして約9.4ms早い)。
+        # 区切りの前後もずれているので、前後と比べるだけでは見逃す。区切りから区切りまでの長さで捨てる
+        reps = make_reports(dur=20)
+        k = min(range(len(reps)), key=lambda i: abs(reps[i][2] - 110.0))
+        for j in (k - 1, k, k + 1):
+            arr, r, t = reps[j]
+            reps[j] = (arr, Report(r.seg, r.n, (r.ts - 14100) & 0xFFFFFFFF), t)
+        w = SecondWindower()
+        out = dict(run(w, reps, end=121))
+        self.assertNotIn(110, out)
+        self.assertNotIn(111, out)
+        for sec, fx in out.items():
+            self.assertEqual(fx, 600000, sec)
+        self.assertIn(109, out)
+        self.assertIn(112, out)
+
+    def test_extra_cycle_between_boundaries_is_not_used(self):
+        # 区切りと区切りの間で余計なパルスを1周期として数えた(50Hz地域で実測、+1Hz相当)。
+        # 区切りの報告自体はずれていないので、前後と比べるだけでは見逃す
+        reps = [(a, Report(r.seg, r.n + 1 if t > 109.5 else r.n, r.ts), t) for a, r, t in make_reports(dur=20)]
+        w = SecondWindower()
+        out = dict(run(w, reps, end=121))
+        self.assertNotIn(110, out)
+        self.assertEqual(w.stats.bad_edge, 1)
+        for sec, fx in out.items():
+            self.assertEqual(fx, 600000, sec)
+        self.assertIn(109, out)
+        self.assertIn(111, out)
 
     def test_small_jitter_is_accepted(self):
         # ふだんの揺らぎ(数十tick)では区切りを捨てない
@@ -195,6 +229,83 @@ class WindowerTest(unittest.TestCase):
         self.assertEqual(w.stats.bad_edge, 0)
         for sec, fx in out:
             self.assertLess(abs(fx - 600000), 30, sec)  # 両端±30tick = 最大約0.0024Hz
+
+    def test_50hz_site_level_jitter_is_accepted(self):
+        # 50Hz地域の明け方に実測した大きさの揺れ(1つの報告が±400tick、前後差で約800tick)でも区切りを捨てない
+        reps = make_reports(dur=20)
+        k = min(range(len(reps)), key=lambda i: abs(reps[i][2] - 110.0))
+        arr, r, t = reps[k]
+        reps[k] = (arr, Report(r.seg, r.n, (r.ts + 400) & 0xFFFFFFFF), t)
+        w = SecondWindower()
+        out = dict(run(w, reps, end=121))
+        self.assertEqual(w.stats.bad_edge, 0)
+        self.assertIn(110, out)
+        self.assertIn(111, out)
+
+    def _shift_report_near(self, reps, sec, ticks):
+        k = min(range(len(reps)), key=lambda i: abs(reps[i][2] - sec))
+        arr, r, t = reps[k]
+        reps[k] = (arr, Report(r.seg, r.n, (r.ts + ticks) & 0xFFFFFFFF), t)
+
+    def test_shifted_boundary_is_counted_but_emitted_by_default(self):
+        # 区切りの報告が60tick(40µs)ずれた。wEdge(1000tick)では捨てないが、前後比較(wBnd)で数える。
+        # 既定(数えるだけ)では値は出す
+        reps = make_reports(dur=20)
+        self._shift_report_near(reps, 110.0, 60)
+        w = SecondWindower()
+        out = dict(run(w, reps, end=121))
+        self.assertEqual(w.stats.bad_edge, 0)
+        self.assertEqual(w.stats.bound_shift, 1)
+        self.assertEqual(w.stats.bound_shift_sec, 2)  # その報告を端に持つ110秒と111秒
+        self.assertIn(110, out)
+        self.assertIn(111, out)
+        self.assertNotEqual(out[110], 600000)  # 60tick分ずれた値になっている
+
+    def test_shifted_boundary_is_dropped_when_enabled(self):
+        for freq, every in ((60.0, 6), (50.0, 5)):
+            reps = make_reports(freq=freq, every=every, dur=20)
+            self._shift_report_near(reps, 110.0, 60)
+            w = SecondWindower(drop_shifted_boundary=True)
+            out = dict(run(w, reps, end=121))
+            self.assertNotIn(110, out, freq)
+            self.assertNotIn(111, out, freq)
+            self.assertIn(109, out, freq)
+            self.assertIn(112, out, freq)
+            self.assertEqual(w.stats.bound_shift_sec, 2, freq)
+            for sec, fx in out.items():
+                self.assertEqual(fx, round(freq * 10000), (freq, sec))
+
+    def test_shift_off_boundary_is_not_counted(self):
+        # 区切りでない報告(秒の変わり目から約0.5秒)のずれは、1秒の値に効かないので数えない
+        reps = make_reports(dur=20)
+        self._shift_report_near(reps, 110.5, 60)
+        w = SecondWindower(drop_shifted_boundary=True)
+        out = run(w, reps, end=121)
+        self.assertEqual(w.stats.bound_shift, 0)
+        for sec, fx in out:
+            self.assertEqual(fx, 600000, sec)
+
+    def test_quantized_capture_jitter_is_not_counted(self):
+        # キャプチャの時刻は4tick刻み。さらに±8tickの揺れがあっても(実測の99.99%は30tick以下)数えない
+        rnd = random.Random(5)
+        reps = [(a, Report(r.seg, r.n, ((r.ts // 4) * 4 + rnd.randint(-2, 2) * 4) & 0xFFFFFFFF), t)
+                for a, r, t in make_reports(dur=60)]
+        w = SecondWindower(drop_shifted_boundary=True)
+        out = run(w, reps, end=161)
+        self.assertEqual(w.stats.bound_shift, 0)
+        self.assertGreaterEqual(len(out), 57)
+
+    def test_frequency_change_is_not_counted(self):
+        # 周波数が変わっていても、0.1秒の間の変化は小さいので数えない。0.1Hz/秒(系統ではまず無い速さ。
+        # 1秒全体を見るwEdgeは捨て始める)でも数えず、0.02Hz/秒なら欠けずに出る
+        for chirp in (0.1, -0.1, 0.02, -0.02):
+            reps = make_reports(dur=30, chirp=chirp)
+            w = SecondWindower(drop_shifted_boundary=True)
+            out = run(w, reps, end=131)
+            self.assertEqual(w.stats.bound_shift, 0, chirp)
+            if abs(chirp) < 0.05:
+                self.assertEqual(w.stats.bad_edge, 0, chirp)
+                self.assertGreaterEqual(len(out), 27, chirp)
 
     def test_waits_for_next_report_before_deciding(self):
         # 区切りの報告が最後に届いた報告なら、次の報告が来るまで(または待ち時間切れまで)その秒は決めない
