@@ -89,6 +89,13 @@ struct MqttUplinkStatus {
   uint32_t bootTarget;
   const char *bootRst;     // rst:    直近のBOOT行のリセット原因(未受信・rst=無しなら空文字列)
   uint32_t pvdLow;         // pvd:    CH32V003が報告した電源電圧低下(VDD<2.9V)の累計
+  // 入力がLowだった幅(PC817のLEDが点いている時間、前回のstatusから今回まで)。lwn=0なら幅の3項目は送らない
+  uint32_t lowWidthN;      // lwn:    幅を測れた周期の数
+  uint32_t lowWidthAvgUs;  // lw:     平均[µs]
+  uint32_t lowWidthMinUs;  // lwmin:  最小[µs]
+  uint32_t lowWidthMaxUs;  // lwmax:  最大[µs]
+  uint32_t lowWidthDutyX10000; // lwd: 平均÷周期×10000(周波数によらず比べるための割合)。周波数不明なら0
+  uint32_t lowWidthExcluded;   // lwx:  幅を測れなかった周期の累計(ESP8266起動以降)
 };
 
 // 定期的に(load()から1分おきに)呼ぶ。QoS1・retain=trueでpublishする(購読開始直後でも

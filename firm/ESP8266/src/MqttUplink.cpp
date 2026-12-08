@@ -12,6 +12,7 @@ extern const char place[];
 
 // --- WireGuard / MQTT config (defined in config.cpp) ---
 extern const char wgPrivateKey[];
+extern const char wgPresharedKey[]; // 空文字列なら事前共有鍵を使わない
 extern const char wgPeerPublicKey[];
 extern const char wgEndpointHost[];
 const extern uint16_t wgEndpointPort;
@@ -22,16 +23,18 @@ extern const char mqttBrokerTunnelIP[];
 const extern uint16_t mqttBrokerPort;
 extern const char mqttUsername[];
 extern const char mqttPassword[];
+extern const char mqttTopicPrefix[]; // 本番は"power/freq/"
 
 namespace {
 
 // PROGMEMポインタは接続の生存期間ずっと保持されるため、setup()冒頭で安定したRAM領域にコピーする
-String wgPrivateKeyStr, wgPeerPublicKeyStr, wgEndpointHostStr, wgLocalAddressStr, wgNetmaskStr;
+String wgPrivateKeyStr, wgPresharedKeyStr, wgPeerPublicKeyStr, wgEndpointHostStr, wgLocalAddressStr, wgNetmaskStr;
 String mqttBrokerTunnelIPStr, mqttUsernameStr, mqttPasswordStr, mqttClientIdStr, mqttTopicStr, mqttErrorTopicStr, mqttStatusTopicStr;
 IPAddress mqttBrokerIP;
 
 void loadRuntimeConfig() {
   wgPrivateKeyStr = FPSTR(wgPrivateKey);
+  wgPresharedKeyStr = FPSTR(wgPresharedKey);
   wgPeerPublicKeyStr = FPSTR(wgPeerPublicKey);
   wgEndpointHostStr = FPSTR(wgEndpointHost);
   wgLocalAddressStr = FPSTR(wgLocalAddress);
@@ -43,23 +46,62 @@ void loadRuntimeConfig() {
   mqttPasswordStr = FPSTR(mqttPassword);
 
   mqttClientIdStr = String(F("freq-esp8266-")) + FPSTR(place);
-  mqttTopicStr = String(F("power/freq/")) + FPSTR(place);
+  mqttTopicStr = String(FPSTR(mqttTopicPrefix)) + FPSTR(place); // 例: power/freq/<place>
   mqttErrorTopicStr = mqttTopicStr + F("/error"); // 例: power/freq/<place>/error
   mqttStatusTopicStr = mqttTopicStr + F("/status"); // 例: power/freq/<place>/status
 }
 
 wireguard_ctx_t ctx = {0};
 wireguard_config_t wg_config = ESP_WIREGUARD_CONFIG_DEFAULT();
-bool wgInitialized = false;
+bool wgInitialized = false;  // esp_wireguard_init()が済んだ
+bool wgReady = false;        // esp_wireguard_connect()が成功し、まだつなぎ直していない
+bool wgNeedConnect = false;  // WireGuardを(つなぎ直しも含めて)つなぐ必要がある
+uint32_t wgLastAttemptMs = 0;
+constexpr uint32_t WG_RETRY_MS = 5000;
 
 AsyncMqttClient mqttClient;
 Ticker mqttReconnectTimer;
 
+// MQTTの接続を始めてから、接続・切断のどちらのコールバックもまだ来ていない間true。
+// 【2026-12】AsyncMqttClient::connect()は状態をCONNECTINGにしてからTCPの接続を始めるが、
+// tcp_new()のメモリ不足や経路が無いことでその場で失敗すると、どちらのコールバックも来ずに
+// CONNECTINGのまま残り、以後のconnect()は何もしなくなる。トンネルが正常ならpingも成功するので、
+// 再起動までMQTTが止まる。MQTT_CONNECT_STUCK_MSを過ぎても決着しなければ、強制的に切断状態へ
+// 戻してつなぎ直す(mqttUplinkLoop())。ふつうの接続失敗(相手が応答しない)はTCPの再送が尽きて
+// 切断のコールバックが来るので、それより十分長くしてある。
+bool mqttConnecting = false;
+uint32_t mqttConnectStartMs = 0;
+constexpr uint32_t MQTT_CONNECT_STUCK_MS = 120000;
+
 Pinger mqPinger;
-Ticker pingTicker;
 bool doPing = false;
 bool doTimeout = false;
 constexpr uint32_t PING_INTERVAL_SEC = 30; // 常時稼働機のためトンネルへの定常負荷を抑える間隔。4発中3発以上失敗で異常判定
+// pingは実時刻の毎分7秒・37秒に打つ。statusのpublish(main.cppのload()、毎分23秒)と14〜16秒ずらし、
+// 電流を引く通信が同じ秒に重ならないようにする。以前は30秒のTickerでWiFi接続時刻が起点だったため、
+// 起動ごとに秒が変わり、statusと重なることがあった(DEVLOG.md 10.1・10.3節)。
+// NTP同期前は実時刻が無いので、millis()で30秒ごとに打つ。
+// 秒は0・30秒や5秒刻みを避けて素数にする(人が決める定期処理はそこに集まりがちで、記録の偏りと見分けにくい)
+constexpr uint32_t PING_PHASE_SEC = 7;
+// pingはWireGuardのピアが上がってから打つ(トンネルが無い間に打っても失敗するだけで、要らない
+// MQTT切断と再ハンドシェイクを起こす)。WiFiが切れたとき・WireGuardをつなぎ直すとき・ピアが落ちて
+// WaitPeerに戻ったときに止め、ピアが上がったら再開する。
+bool pingActive = false;
+int64_t lastPingSlot = -1;      // 実時刻の30秒枠の番号。-1は「次の確認で今の枠を記録するだけ」
+uint32_t lastPingMs = 0;        // ピアが上がった時刻・NTP同期前に最後に打った時刻
+
+static void startPing() {
+  pingActive = true;
+  lastPingSlot = -1;
+  lastPingMs = millis();
+}
+
+// pingを止める。未処理のping・失敗の判定も捨てる(止める前の状態についての判定なので)
+static void stopPing() {
+  pingActive = false;
+  doPing = false;
+  doTimeout = false;
+}
 
 bool doWifiReconnect = false;
 bool timeSynced = false;
@@ -128,31 +170,58 @@ void onMqttPublishAcked(uint16_t packetId) {
   }
 }
 
-void connectToWireguard() {
-  wg_config.private_key = wgPrivateKeyStr.c_str();
-  wg_config.public_key = wgPeerPublicKeyStr.c_str();
-  wg_config.endpoint = wgEndpointHostStr.c_str();
-  wg_config.port = wgEndpointPort;
-  wg_config.address = wgLocalAddressStr.c_str();
-  wg_config.netmask = wgNetmaskStr.c_str();
+// WireGuardを(つなぎ直しも含めて)つなぐ。成功したらtrue。
+// 【2026-12】以前は失敗するとWiFiが切れてつながり直すまで再試行せず、最初の接続は戻り値も見て
+// いなかった。失敗したらloop()から5秒おきに再試行する(WG_RETRY_MS)。失敗してnetifが無い
+// (ctx.netif == NULL)ままesp_wireguard_disconnect()・peer_is_up()を呼ぶとNULL参照で落ちるので、
+// netifがあるときだけdisconnectし、ピアの確認はpeerUp()を通す。
+bool tryConnectWireguard() {
+  if (!wgInitialized) {
+    wg_config.private_key = wgPrivateKeyStr.c_str();
+    wg_config.preshared_key = wgPresharedKeyStr.length() > 0 ? wgPresharedKeyStr.c_str() : nullptr;
+    wg_config.public_key = wgPeerPublicKeyStr.c_str();
+    wg_config.endpoint = wgEndpointHostStr.c_str();
+    wg_config.port = wgEndpointPort;
+    wg_config.address = wgLocalAddressStr.c_str();
+    wg_config.netmask = wgNetmaskStr.c_str();
+    if (esp_wireguard_init(&wg_config, &ctx) != ESP_OK) {
+      return false;
+    }
+    wgInitialized = true;
+  }
+  if (ctx.netif != NULL) {
+    esp_wireguard_disconnect(&ctx);
+  }
+  return esp_wireguard_connect(&ctx) == ESP_OK;
+}
 
-  esp_wireguard_init(&wg_config, &ctx);
-  esp_wireguard_connect(&ctx);
+// WireGuardがつながっていて、ピアとの鍵が有効か
+bool peerUp() {
+  return wgReady && ctx.netif != NULL && esp_wireguard_peer_is_up(&ctx) == ESP_OK;
 }
 
 void connectToMqtt() {
+  if (mqttClient.connected()) {
+    return;
+  }
+  if (!mqttConnecting) {
+    mqttConnecting = true;
+    mqttConnectStartMs = millis();
+  }
   mqttClient.connect();
 }
 
 void onMqttConnect(bool sessionPresent) {
+  mqttConnecting = false;
   Serial.print(F("MQTT connected. sessionPresent="));
   Serial.println(sessionPresent);
 }
 
 void onMqttDisconnect(AsyncMqttClientDisconnectReason reason) {
+  mqttConnecting = false;
   Serial.print(F("MQTT disconnected. reason="));
   Serial.println((uint8_t)reason);
-  if (WiFi.isConnected() && esp_wireguard_peer_is_up(&ctx) == ESP_OK) {
+  if (WiFi.isConnected() && peerUp()) {
     mqttReconnectTimer.once(2, connectToMqtt);
   }
   else if (WiFi.isConnected()) {
@@ -163,6 +232,7 @@ void onMqttDisconnect(AsyncMqttClientDisconnectReason reason) {
     // WiFiが切れ直すまでMQTTが永久に止まる。loop()側の待機段階に戻し、ピアがupに戻ったら
     // (鍵が無効な間はライブラリが5秒おきにハンドシェイクを試みる)そこから接続させる。
     linkStage = LinkStage::WaitPeer;
+    stopPing(); // ピアが上がり直したらloop()側で再開する
   }
 }
 
@@ -222,7 +292,9 @@ void mqttUplinkSetup() {
   }
 
   mqPinger.OnEnd([](const PingerResponse &r){
-    if (r.TotalSentRequests - r.TotalReceivedResponses > 2) {
+    // 打っている途中でWiFiが切れた・ピアが落ちた(pingを止めた)なら、その結果は捨てる。古い結果で
+    // つなぎ直した後のMQTTを切ったり、再ハンドシェイクを起こしたりしないため
+    if (pingActive && r.TotalSentRequests - r.TotalReceivedResponses > 2) {
       doTimeout = true;
     }
     return true;
@@ -230,12 +302,33 @@ void mqttUplinkSetup() {
 }
 
 void mqttUplinkOnWifiGotIP() {
-  pingTicker.attach(PING_INTERVAL_SEC, [](){ doPing = true; });
+  stopPing(); // WireGuardをつなぎ直すので、ピアが上がるまで止める
   doWifiReconnect = true;
 }
 
 void mqttUplinkOnWifiDisconnected() {
-  pingTicker.detach();
+  stopPing();
+}
+
+// 実時刻の毎分PING_PHASE_SEC秒・+30秒にdoPingを立てる。loop()が止まって枠の秒を飛ばしても、
+// 枠が変わったことで拾う(枠の途中で1回だけ打つ)。
+static void schedulePing() {
+  if (!pingActive) {
+    return;
+  }
+  time_t now = time(NULL);
+  if (epochValid(now)) {
+    int64_t slot = ((int64_t)now - PING_PHASE_SEC) / PING_INTERVAL_SEC;
+    if (lastPingSlot < 0) {
+      lastPingSlot = slot; // ピアが上がった直後・同期した直後は、今の枠を記録するだけ
+    } else if (slot != lastPingSlot) {
+      lastPingSlot = slot;
+      doPing = true;
+    }
+  } else if ((uint32_t)(millis() - lastPingMs) >= PING_INTERVAL_SEC * 1000) {
+    lastPingMs = millis();
+    doPing = true;
+  }
 }
 
 void mqttUplinkLoop() {
@@ -243,25 +336,30 @@ void mqttUplinkLoop() {
     doWifiReconnect = false;
     // WireGuardの接続処理自体はここ(loop()内)で行う。WiFiEventHandlerの中で行うとSoft WDTで
     // 落ちる(CLAUDE.md参照)ため、ハンドラはフラグを立てるだけにしている。
-    if (!wgInitialized) {
-      connectToWireguard();
-      wgInitialized = true;
+    wgReady = false; // つなぎ直す間はピアの確認をしない(peerUp()が偽)
+    wgNeedConnect = true;
+    wgLastAttemptMs = millis() - WG_RETRY_MS; // すぐ試す
+    linkStage = LinkStage::Idle;
+  }
+
+  if (wgNeedConnect && WiFi.isConnected() && (uint32_t)(millis() - wgLastAttemptMs) >= WG_RETRY_MS) {
+    wgLastAttemptMs = millis();
+    if (tryConnectWireguard()) {
+      wgNeedConnect = false;
+      wgReady = true;
+      linkStage = LinkStage::WaitPeer;
+      lastStageCheckMs = millis() - STAGE_CHECK_INTERVAL_MS; // 次の確認をすぐ行う
     } else {
-      esp_wireguard_disconnect(&ctx);
-      if (esp_wireguard_connect(&ctx) != ESP_OK) {
-        linkStage = LinkStage::Idle;
-        return; // 次のgot-IP/disconnectサイクルで再試行される
-      }
+      Serial.println(F("WireGuard connect failed, retrying in 5 s"));
     }
-    linkStage = LinkStage::WaitPeer;
-    lastStageCheckMs = millis() - STAGE_CHECK_INTERVAL_MS; // 次の確認をすぐ行う
   }
 
   if (linkStage != LinkStage::Idle && (uint32_t)(millis() - lastStageCheckMs) >= STAGE_CHECK_INTERVAL_MS) {
     lastStageCheckMs = millis();
-    if (linkStage == LinkStage::WaitPeer && esp_wireguard_peer_is_up(&ctx) == ESP_OK) {
+    if (linkStage == LinkStage::WaitPeer && peerUp()) {
       esp_wireguard_add_allowed_ip(&ctx, mqttBrokerTunnelIPStr.c_str(), wgNetmaskStr.c_str());
       linkStage = LinkStage::WaitTime;
+      startPing(); // トンネルが通ってからpingの死活監視を始める(最初は次の枠から)
     }
     if (linkStage == LinkStage::WaitTime && (timeSynced || epochValid(time(NULL)))) {
       timeSynced = true;
@@ -278,6 +376,20 @@ void mqttUplinkLoop() {
     esp_wireguard_force_handshake(&ctx);
   }
 
+  // MQTTの接続がCONNECTINGのまま固まっていたら(mqttConnectingの説明を参照)、強制的に切断状態に
+  // 戻してつなぎ直す。disconnect(true)はCONNECTINGなら状態をDISCONNECTEDにし、TCPが残っていれば
+  // 閉じる(そのときは切断のコールバックも来る)。
+  if (mqttConnecting && !mqttClient.connected() &&
+      (uint32_t)(millis() - mqttConnectStartMs) >= MQTT_CONNECT_STUCK_MS) {
+    Serial.println(F("MQTT connect stuck, resetting"));
+    mqttConnecting = false;
+    mqttClient.disconnect(true);
+    if (WiFi.isConnected() && peerUp()) {
+      connectToMqtt();
+    }
+  }
+
+  schedulePing();
   if (doPing) {
     doPing = false;
     mqPinger.Ping(mqttBrokerIP, 4, 200);   // タイムアウト(ms)の引数を忘れずに(Pinger::Pingにデフォルト値はない)
@@ -321,8 +433,8 @@ void mqttUplinkResolveProvisional(int64_t offsetUs, time_t now) {
     converted++;
   }
   // 観測は同期より前なのでb<同期時刻<now+1、四捨五入してもnow+1を超えることは本来無いが、念のため
-  // それより先のものは捨てる。now/now+1になったもの(同期前最後の観測と同期後最初のload()が同じ秒に
-  // 入った)は残し、main.cppのpushNewFrames()側でその秒まで使用済みとして扱う
+  // それより先のものは捨てる。同期後の秒は、main.cppのemitSeconds()がfreqLinkRebase()で同じ四捨五入の
+  // 次の秒から続けるので、付け替えた秒と重ならない
   size_t dropped = 0;
   SampleQueue::Entry last;
   while (sampleQueue.len > inflightCount && sampleQueue.at(sampleQueue.len - 1, last) && last.ts > now + 1) {
@@ -384,7 +496,7 @@ bool mqttUplinkPushCh32vBoot(time_t seenAt, uint32_t clockHz, uint32_t icf, uint
 }
 
 void mqttUplinkPushStatus(const MqttUplinkStatus &st) {
-  StaticJsonDocument<512> doc;
+  StaticJsonDocument<768> doc; // 21項目。ESP8266では1項目16バイト(キーと文字列はポインタで持つ)
   doc["t"] = (uint32_t)time(nullptr);
   doc["up"] = st.uptimeSec;
   doc["frames"] = st.frames;
@@ -400,7 +512,15 @@ void mqttUplinkPushStatus(const MqttUplinkStatus &st) {
   doc["target"] = st.bootTarget;
   doc["rst"] = st.bootRst ? st.bootRst : "";
   doc["pvd"] = st.pvdLow;
-  char payload[384];
+  doc["lwn"] = st.lowWidthN;
+  if (st.lowWidthN > 0) {
+    doc["lw"] = st.lowWidthAvgUs;
+    doc["lwmin"] = st.lowWidthMinUs;
+    doc["lwmax"] = st.lowWidthMaxUs;
+    doc["lwd"] = st.lowWidthDutyX10000;
+  }
+  doc["lwx"] = st.lowWidthExcluded;
+  char payload[512]; // 全項目が10桁でも約420バイト
   size_t len = serializeJson(doc, payload, sizeof(payload));
   mqttClient.publish(mqttStatusTopicStr.c_str(), 1, true, payload, len);
 }

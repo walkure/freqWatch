@@ -7,6 +7,7 @@ PROGMEM extern const char wifiPass[] = "PASSWORD";
 
 // --- WireGuard ---
 PROGMEM extern const char wgPrivateKey[]    = "WG_DEVICE_PRIVATE_KEY";
+PROGMEM extern const char wgPresharedKey[]  = ""; // WireGuardの事前共有鍵(base64、wg genpsk)。使わないなら空文字列
 PROGMEM extern const char wgPeerPublicKey[] = "WG_SERVER_PUBLIC_KEY";
 PROGMEM extern const char wgEndpointHost[]  = "WG_ENDPOINT_HOST_OR_IP";
 const extern uint16_t     wgEndpointPort    = 51820;
@@ -18,3 +19,5 @@ PROGMEM extern const char mqttBrokerTunnelIP[] = "10.x.x.y";
 const extern uint16_t     mqttBrokerPort       = 1883;
 PROGMEM extern const char mqttUsername[]       = ""; // 空="MQTTレベルの認証なし"
 PROGMEM extern const char mqttPassword[]       = "";
+// topicの先頭。topicは <mqttTopicPrefix><place>。試験用の機器は"test/freq/"にすると本番のreceiverに拾われない
+PROGMEM extern const char mqttTopicPrefix[]    = "power/freq/";

@@ -8,147 +8,71 @@
 
 #include "FreqLink.h"
 #include "MqttUplink.h"
+#include "UartTap.h"
 
 constexpr uint8_t I2C_SCL = 14;
 constexpr uint8_t I2C_SDA = 5;
 
 float metricsFreq;
+bool metricsWifiUp = false;
+int32_t metricsWifiRssi = 0;
+int32_t metricsWifiChannel = 0;
+int metricsWifiPhyMode = 0; // WiFiPhyMode_t: 1=11b, 2=11g, 3=11n
+String metricsWifiBssid;
 
-// 実時刻(time(NULL))の秒が変わるたびにloop()から1回呼ぶ。nowはその新しい秒で、MQTTに載せる
-// 観測時刻(t)としてそのまま使う。
+// 【観測時刻tの決め方】(2026-11-25〜。経緯はDEVLOG.md §2・§8)
+// CH32V003は約100msごとに「区間の番号・周期の累計・そのエッジのTCXO時刻」を送ってくる(R行)。
+// FreqWindower(FreqLink経由)がそれをESP8266の時計に対応づけ、ESP8266の時計の秒Nに一番近い報告を区切りにして、
+// 前の秒の区切りからの周波数をt=Nの値にする。1秒にちょうど1件で、tと値の区間([N-1, N])がそろう。
+// 以前はCH32V003が自分の1秒ごとに周波数を送り、ESP8266が届いた秒で振り分けていた(pushNewFrames())。
+// 両者の秒の位相が合わないため、1秒に0件・2件の秒を保留・埋め戻しで吸収する必要があり、秒の変わり目付近で
+// 欠けや1秒の遅れが出ていた。NTP同期前の分を実時刻に直すときも、起動の約25%でtが1秒ずれていた。
 //
-// 【2026-11 観測時刻の割り当てを2回修正した経緯】
-//  (1) 当初は1秒Tickerでload()を呼び、呼び出し間隔(us)を積算して秒を割り当てていた。loop()が
-//      止められて(WireGuardの鍵交換などで数百ms)「長い間隔+短い間隔」の組になると、同じtが2回・
-//      直前の1秒が欠落する現象が約2分おきに起きた(2時間で38回)。
-//  (2) 次にTickerの発火回数でtを進めたが、ESP8266のTicker(os_timer)は発火が遅れるとその時点を
-//      起点に次の1秒を数え直すため、遅れ(WiFi再接続の試行中に約0.5秒)の分だけtが実時刻から遅れ、
-//      2秒を超えたところで実時刻に合わせ直す際に3秒分が飛んだ(WiFi切断中に約80秒おき)。
-//  実時刻の秒をそのままtにすれば、呼ばれるタイミングが遅れても重複・欠落・ずれは起きない。
-//  欠落が起きるのはloop()が1秒以上止められて秒の変わり目を2回とも見逃した時だけで、その秒は
-//  実際に観測できていない。
-// 【2026-11修正】以前はload()(実時刻の秒が変わるたびに1回)ごとにfreqLinkReadFixedPoint()(直近の
-// 値)をそのまま積んでいた。CH32V003のフレームは約1Hzだが周期はESP8266の時計の秒と同期しておらず、
-// 到着が秒の変わり目付近に来ると「1秒の間に0件」と「2件」が交互に起きる。0件の秒は直前の値を
-// 新しいtで送り直し(実在しない観測値)、2件の秒は古い方を捨てていた(約2.8時間で各25件前後、
-// NTP同期直後の境目でも同じ重複が出た)。
-// 前回のload()以降に新しく届いたフレームだけを、1件につき1回だけ積むようにする:
-//   0件で保留も無い : 積まない(重複させない)
-//   前の秒が空いている: 古い順に空いている秒へ埋め戻し、最新をtにする
-//   入りきらない分   : 保留(最大PENDING_MAX件)し、以後の0件の秒に古い順で使う
-// ESP8266とCH32V003は別クロックなので、フレーム到着が秒の変わり目付近を行き来して「0件の秒」と
-// 「2件の秒」が交互に起きるのは避けられない。保留が1件だけだと、0件の秒が来る前に次のフレームが
-// 届いた時に捨てるしかなく、約10時間で9件を捨て・12秒が抜けていた(2026-11-16夜間試験)。
-// 保留を数件持てば、後に来る0件の秒でほぼ吸収できる。代わりにtが最大PENDING_MAX秒遅れうる。
-// ただし保留は0件の秒にしか消化されないので、到着の位相が安定している(1秒に1件ずつ確実に届く)と
-// 保留が残り続け、tが実時刻から遅れたまま固定される(2026-11-23、起動直後のWiFi接続中に0件と2件の秒が
-// 出て1件残り、以後ずっと1秒遅れた)。保留がPENDING_STUCK_SEC秒続けて減らなければ、遅れが固定されたと
-// みなして最も古い1件を捨て、tを実時刻に戻す。通常の0件/2件の行き来なら0件の秒がすぐ来るので該当しない。
-struct FramePushStats { uint32_t emptySec, backfilled, pendingUsed, dropped, stuckDropped; };
-FramePushStats s_framePush = {};
-// 最後に積んだtの秒。NTP同期時はmqttUplinkResolveProvisional()と同じく実時刻へ付け替える
-// (付け替えないと、同期直後の「前の秒が空き」判定が仮タイムスタンプ基準になり、付け替え済みの
-// 最後の観測と同じtへ埋め戻してしまう)
-time_t s_lastPushedSec = 0;
+// NTP同期前は起動からの秒(micros64()の秒、仮の秒)で区切り、仮タイムスタンプのままMQTTの送信キューに積む。
+// 同期したら、送信キューの仮タイムスタンプ(mqttUplinkResolveProvisional())と区切りの続き(freqLinkRebase())を
+// 同じoffsetUsで実時刻へ移す。仮の秒の区切りはちょうど1秒おきなので、四捨五入で付け替えてもtは欠けも重複もしない
+// (test/test_freq_windowerのtest_presync_rebase_is_continuous)。
 
-constexpr size_t PENDING_MAX = 3;
-constexpr uint32_t PENDING_STUCK_SEC = 60;
-
-void pushNewFrames(time_t now) {
-  static uint32_t lastSeenFrames = 0;
-  static uint32_t pending[PENDING_MAX];
-  static size_t   pendingCount = 0;
-  static uint32_t pendingStuckSec = 0; // 保留が減らずに残っている連続秒数
-
-  // 候補 = 保留(古い順) + 新着フレーム(古い順)
-  uint32_t cand[PENDING_MAX + 8];
-  size_t   nc = 0;
-  for (size_t i = 0; i < pendingCount; i++) {
-    cand[nc++] = pending[i];
-  }
-  const size_t fromPending = pendingCount;
-  pendingCount = 0;
-
-  uint32_t fc = freqLinkFrameCount();
-  for (uint32_t seq = lastSeenFrames; seq < fc; seq++) {
-    uint32_t v;
-    if (nc < sizeof(cand) / sizeof(cand[0]) && freqLinkFrameBySeq(seq, &v)) {
-      cand[nc++] = v;
-    } else {
-      s_framePush.dropped++; // 履歴から消えた(load()が8秒以上止まった)等
-    }
-  }
-  lastSeenFrames = fc;
-
-  if (nc == 0) {
-    s_framePush.emptySec++;
-    return;
-  }
-
-  size_t use = 0;
-  if (s_lastPushedSec < now) {
-    // 前のload()以降に空いている秒(最大でnow-1-s_lastPushedSec個)へ古い順に埋め戻し、最後の1件をnowにする。
-    // 起動直後(setup()中に数件届く)やload()が一時的に遅れた場合も、空いている秒の数までは取りこぼさない
-    time_t freeBefore = now - 1 - s_lastPushedSec;
-    if (freeBefore > (time_t)(nc - 1)) {
-      freeBefore = (time_t)(nc - 1);
-    }
-    use = (size_t)freeBefore + 1;
-    for (size_t i = 0; i < use; i++) {
-      mqttUplinkPush(cand[i], now - (time_t)(use - 1 - i));
-    }
-    s_framePush.backfilled += use - 1;
-    s_framePush.pendingUsed += use < fromPending ? use : fromPending;
-    s_lastPushedSec = now;
-  }
-  // else: この秒は既に使用済み(NTP同期の瞬間に、同期前最後の観測が同期後最初のload()と同じか次の実時刻の
-  // 秒に入った場合)。全部保留して次の秒以降に回す
-
-  // 残りを保留する。PENDING_MAXを超える分は古いものから捨てる(tの遅れがPENDING_MAX秒を超えないように)
-  size_t rest = nc - use;
-  size_t skip = rest > PENDING_MAX ? rest - PENDING_MAX : 0;
-  s_framePush.dropped += skip;
-  for (size_t i = use + skip; i < nc; i++) {
-    pending[pendingCount++] = cand[i];
-  }
-
-  if (pendingCount == 0 || pendingCount < fromPending) {
-    pendingStuckSec = 0;
-  } else if (++pendingStuckSec >= PENDING_STUCK_SEC) {
-    for (size_t i = 1; i < pendingCount; i++) {
-      pending[i - 1] = pending[i];
-    }
-    pendingCount--;
-    s_framePush.stuckDropped++;
-    pendingStuckSec = 0;
-  }
+void pushSample(int64_t t, uint32_t freqX10000, void *) {
+  mqttUplinkPush(freqX10000, (time_t)t);
 }
 
-void load(time_t now){
-  auto afreq = freqLinkRead();
-  time_t pushEpoch = now;
-
-  // NTP同期を初めて検知したら、それまで仮タイムスタンプ(起動からの経過秒)で積んでいた観測を
-  // 実時刻に付け替える(MqttUplink.hのmqttUplinkResolveProvisional()参照)。下のpushより前に行うこと
-  static bool timeWasValid = false;
-  if (!timeWasValid && epochValid(now)) {
-    timeWasValid = true;
+// loop()から毎回呼ぶ。NTP同期を初めて検知したら仮の秒を実時刻へ移し、決められる秒の値を送信キューへ積む。
+void emitSeconds() {
+  static bool synced = false;
+  int64_t offsetUs = 0;
+  int64_t realNowUs;
+  if (epochValid(time(NULL))) {
     struct timeval tv;
     gettimeofday(&tv, nullptr);
-    int64_t offsetUs = (int64_t)tv.tv_sec * 1000000LL + tv.tv_usec - (int64_t)micros64();
-    mqttUplinkResolveProvisional(offsetUs, now);
-    if (s_lastPushedSec > 0) {
-      s_lastPushedSec = provisionalToRealSec(s_lastPushedSec, offsetUs);
+    realNowUs = (int64_t)tv.tv_sec * 1000000LL + tv.tv_usec;
+    offsetUs = realNowUs - (int64_t)micros64();
+    if (!synced) {
+      synced = true;
+      mqttUplinkResolveProvisional(offsetUs, (time_t)(realNowUs / 1000000LL));
+      freqLinkRebase(offsetUs);
     }
+  } else {
+    realNowUs = (int64_t)micros64();
   }
+  freqLinkEmitSeconds(offsetUs, realNowUs, pushSample, nullptr);
+}
+
+// 実時刻(time(NULL))の秒が変わるたびにloop()から1回呼ぶ。LCD・/metrics・状態の送信を行う
+// (周波数の送信キューへの積み込みはemitSeconds())。
+void load(time_t now){
+  auto afreq = freqLinkRead();
 
   // 毎秒の状態をシリアルに出す(ベンチでの確認用。本番の状態はMQTTのstatusトピックで見る)
+  // wOut=値を出した秒、wNoB=区切りにできる報告が無かった秒、wSeg=区間が変わって出さなかった秒、
+  // wTail/wHead=区切りの報告が区間の最後・最初だったので出さなかった秒、
+  // wEdge=区切りから区切りまでの長さが周期数と合わなかった(パルスがずれた・数え損ねた)ので出さなかった秒、
+  // wOffR=時刻の対応づけをやり直した回数、wTrim=溜めきれずに捨てた報告(../CH32V003/PROTOCOL.md)
+  const FreqWindowStats &ws = freqLinkWindowStats();
   Serial.print(F("t="));
-  Serial.print((uint32_t)pushEpoch);
-  Serial.print(F(" rawT="));
   Serial.print((uint32_t)now);
-  Serial.print(F(" frames="));
-  Serial.print(freqLinkFrameCount());
+  Serial.print(F(" reports="));
+  Serial.print(freqLinkReportCount());
   Serial.print(F(" lerr="));
   Serial.print(freqLinkErrorCount());
   Serial.print(F(" tcxoErr="));
@@ -158,19 +82,27 @@ void load(time_t now){
   Serial.print(F(" boot="));
   Serial.print(freqLinkBootCount());
   Serial.print(F(" rej="));
-  Serial.print(freqLinkLastRejectedCount());
+  Serial.print(freqLinkRejectedTotal());
   Serial.print(F(" pvd="));
   Serial.print(freqLinkPvdLowTotal());
-  Serial.print(F(" fEmpty="));
-  Serial.print(s_framePush.emptySec);
-  Serial.print(F(" fBack="));
-  Serial.print(s_framePush.backfilled);
-  Serial.print(F(" fPend="));
-  Serial.print(s_framePush.pendingUsed);
-  Serial.print(F(" fDrop="));
-  Serial.print(s_framePush.dropped);
-  Serial.print(F(" fStuck="));
-  Serial.print(s_framePush.stuckDropped);
+  Serial.print(F(" rovr="));
+  Serial.print(freqLinkLastReportOverrun());
+  Serial.print(F(" wOut="));
+  Serial.print(ws.emitted);
+  Serial.print(F(" wNoB="));
+  Serial.print(ws.noBoundary);
+  Serial.print(F(" wSeg="));
+  Serial.print(ws.segBreak);
+  Serial.print(F(" wTail="));
+  Serial.print(ws.tailDrop);
+  Serial.print(F(" wHead="));
+  Serial.print(ws.segHead);
+  Serial.print(F(" wEdge="));
+  Serial.print(ws.badEdge);
+  Serial.print(F(" wOffR="));
+  Serial.print(ws.offsetReset);
+  Serial.print(F(" wTrim="));
+  Serial.print(ws.trimmed);
   Serial.print(F(" uOvf="));
   Serial.print(freqLinkUartOverrunCount());
   Serial.print(F(" uErr="));
@@ -182,6 +114,15 @@ void load(time_t now){
   Serial.print(F(" f="));
   Serial.println(afreq, 4);
   metricsFreq = afreq;
+  // /metricsのWiFiの値。WiFiの関数はWebサーバのコールバック(lwIPの文脈)ではなくここ(loop())で読み、
+  // コールバックは控えを返すだけにする
+  metricsWifiUp = WiFi.isConnected();
+  if (metricsWifiUp) {
+    metricsWifiRssi = WiFi.RSSI();
+    metricsWifiChannel = WiFi.channel();
+    metricsWifiPhyMode = (int)WiFi.getPhyMode();
+    metricsWifiBssid = WiFi.BSSIDstr();
+  }
 
   // CH32V003の状態は本番ではMQTT経由でしか見えないので、BOOT行の受信と累計カウンタを送る。
   // 周波数がNaNの間(=CH32V003が異常な時ほど)も送りたいので、下のNaN時のreturnより前に置く。
@@ -202,13 +143,19 @@ void load(time_t now){
       }
     }
 
-    constexpr uint32_t STATUS_INTERVAL_TICKS = 60;
-    static uint32_t statusTicks = STATUS_INTERVAL_TICKS; // NTP同期後の最初のtickで1回送る
-    if (++statusTicks >= STATUS_INTERVAL_TICKS) {
-      statusTicks = 0;
+    // statusは実時刻の毎分STATUS_PHASE_SEC秒に送る(NTP同期後の最初のtickでも1回送る)。pingの死活監視
+    // (MqttUplink.cpp、毎分7秒・37秒)と14〜16秒ずらし、電流を引く通信が同じ秒に重ならないようにする。
+    // 以前は同期後の最初のtickを起点に60tickごとで、起動ごとに秒が変わっていた(DEVLOG.md 10.3節)。
+    // 枠の番号で判定するので、loop()が止まってその秒を飛ばしても、その分の1回は次のtickで送る。
+    constexpr int64_t STATUS_INTERVAL_SEC = 60;
+    constexpr int64_t STATUS_PHASE_SEC = 23;
+    static int64_t lastStatusSlot = -1;
+    int64_t statusSlot = ((int64_t)now - STATUS_PHASE_SEC) / STATUS_INTERVAL_SEC;
+    if (statusSlot != lastStatusSlot) {
+      lastStatusSlot = statusSlot;
       MqttUplinkStatus st;
       st.uptimeSec      = millis() / 1000;
-      st.frames         = freqLinkFrameCount();
+      st.frames         = freqLinkReportCount();
       st.lineErrors     = freqLinkErrorCount();
       st.uartOverruns   = freqLinkUartOverrunCount();
       st.uartRxErrors   = freqLinkUartRxErrorCount();
@@ -221,6 +168,21 @@ void load(time_t now){
       st.bootTarget     = freqLinkLastBootTargetSamples();
       st.bootRst        = freqLinkLastBootRst();
       st.pvdLow         = freqLinkPvdLowTotal();
+      // Lowの幅: ティックをµsに直し、周期に対する割合も付ける(周期は今の周波数から。NaNなら0)
+      FreqLinkLowWidth lw = freqLinkTakeLowWidth();
+      uint32_t tickHz = freqLinkTickHz();
+      st.lowWidthN = lw.n;
+      st.lowWidthAvgUs = st.lowWidthMinUs = st.lowWidthMaxUs = st.lowWidthDutyX10000 = 0;
+      if (lw.n > 0 && tickHz > 0) {
+        double avgTicks = (double)lw.sum / lw.n;
+        st.lowWidthAvgUs = (uint32_t)(avgTicks * 1e6 / tickHz + 0.5);
+        st.lowWidthMinUs = (uint32_t)((uint64_t)lw.min * 1000000u / tickHz);
+        st.lowWidthMaxUs = (uint32_t)((uint64_t)lw.max * 1000000u / tickHz);
+        if (isfinite(afreq)) {
+          st.lowWidthDutyX10000 = (uint32_t)(avgTicks / tickHz * afreq * 10000.0 + 0.5);
+        }
+      }
+      st.lowWidthExcluded = freqLinkLowWidthExcludedTotal();
       mqttUplinkPushStatus(st);
     }
   }
@@ -255,11 +217,6 @@ void load(time_t now){
   }
 
   auto freqMetric = String(afreq,4);
-  // NTP同期前も仮タイムスタンプ(起動からの経過秒)のまま積み、同期後に実時刻へ付け替えてから送る
-  // (上のmqttUplinkResolveProvisional()参照)。
-  // CH32V003本来の固定小数点精度(小数点4桁)のまま送る。floatのafreqはLCD表示等の
-  // 用途向けで、MQTT送信にはfloatを経由しない固定小数点値を使う(FreqLink.h参照)
-  pushNewFrames(pushEpoch);
   AQMI2CLCD.returnHome();
   AQMI2CLCD.print(freqMetric);
 }
@@ -320,9 +277,10 @@ void updateLcdLinkStatus() {
 }
 
 void setup() {
-  // CH32V003からの受信用。既定の256バイトだと、loop()が数百ms〜数秒止められた時に溢れる
-  // (1行最大約90バイト、通常は約1秒に1行)。Serial.begin()より前に設定すること
-  Serial.setRxBufferSize(1024);
+  // CH32V003からの受信用。既定の256バイトだと、loop()が数百ms〜数秒止められた時に溢れる。
+  // R行(最大約40バイト)が毎秒約10行、S行が毎秒約1行で毎秒約350バイトなので、2048バイトで約6秒分。
+  // Serial.begin()より前に設定すること
+  Serial.setRxBufferSize(2048);
   Serial.begin(FREQLINK_BAUD);
   Serial.println(F("Waiting for power."));
   Wire.begin(I2C_SDA,I2C_SCL);
@@ -337,6 +295,10 @@ void setup() {
   // 観測自体が行われず、MQTTの送信キューにも何も溜まらなかった(実機で約250秒欠落)。NTPで一度
   // 合わせた時刻はWiFiが切れても内部時計で進むので、切れていた間の値も正しい時刻でキューに入る。
   freqLinkBegin();
+
+  // CH32V003から受けた行をLAN内のTCP(UART_TAP_PORT)でも見られるようにする(観測用、UartTap.h)
+  uartTapBegin();
+  freqLinkSetLineTap(uartTapLine);
 
   configTime(9*3600, 0, "ntp.jst.mfeed.ad.jp", "ntp.nict.jp", "time.google.com");
 
@@ -356,6 +318,7 @@ void setup() {
 void loop() {
   mqttUplinkLoop();
   freqLinkLoop();
+  emitSeconds();
 
   // 実時刻の秒が変わったらload()を1回呼ぶ(load()のコメント参照)。NTPの補正で時刻が戻った場合は、
   // 同じ秒を2回送らないよう、戻った先の秒に追いつくまで待つ。
@@ -373,12 +336,25 @@ void handleNotFound(AsyncWebServerRequest *request) {
 }
 
 void handleMetrics(AsyncWebServerRequest *request) {
-  if(!isfinite(metricsFreq)){
-    return;
+  // 周波数がNaNの間はpower_freqの行だけ省く(以前はNaNの間は応答そのものを返していなかった)
+  String message;
+  if (isfinite(metricsFreq)) {
+    message = F("# HELP power_freq The frequency of power line.\n# TYPE power_freq gauge\npower_freq ");
+    message.concat(String(metricsFreq,4));
+    message.concat(F("\n"));
   }
-  auto message = String(F("# HELP power_freq The frequency of power line.\n# TYPE power_freq gauge\npower_freq "));
-  message.concat(String(metricsFreq,4));
-  message.concat(F("\n"));
+  // WiFiの接続状態。電源の落ち込み(通信の電流)と電波の条件の関係を見るため(DEVLOG.md 10.3節)
+  if (metricsWifiUp) {
+    message.concat(F("# HELP wifi_rssi_dbm RSSI of the associated AP.\n# TYPE wifi_rssi_dbm gauge\nwifi_rssi_dbm "));
+    message.concat(metricsWifiRssi);
+    message.concat(F("\n# HELP wifi_channel WiFi channel.\n# TYPE wifi_channel gauge\nwifi_channel "));
+    message.concat(metricsWifiChannel);
+    message.concat(F("\n# HELP wifi_info Associated AP (BSSID) and PHY mode (1=11b, 2=11g, 3=11n).\n# TYPE wifi_info gauge\nwifi_info{bssid=\""));
+    message.concat(metricsWifiBssid);
+    message.concat(F("\",phy=\""));
+    message.concat(metricsWifiPhyMode);
+    message.concat(F("\"} 1\n"));
+  }
   request->send(200, "text/plain", message);
 }
 

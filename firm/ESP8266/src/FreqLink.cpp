@@ -13,11 +13,14 @@ namespace {
 // 時刻からビットを復元する方式なので、割り込みの遅れにも、ビット途中の短いノイズにも弱い。
 // ハードウェアUARTはビット中央でサンプリングしてFIFOに貯めるので、どちらにも強い。
 
-// 最長の行より十分大きい固定バッファ。溢れたら行全体を捨てて再同期する。
-// 最長はERR no_zerocross_signalの診断値付き行で、全項目がuint32_t最大桁でも約90文字。
-constexpr size_t LINE_BUF_SIZE = 128;
+// 最長の行より大きい固定バッファ。溢れたら再同期する。
+// 最長はS行で、全項目がuint32_t最大桁だとCR込みで284文字(../CH32V003/test/test_freqlinkframeの
+// test_status_all_max_fits_in_288)。ふだんは100〜130文字。以前は128で、Lowの幅(2026-12-05)を足した時点で
+// 最長の行が収まらなくなっていた(実際の行は短いので溢れてはいなかった)。
+constexpr size_t LINE_BUF_SIZE = 320;
 
-// 一定時間新しい有効フレームが来なければfreqLinkRead()はNaNを返す
+// 一定時間新しい1秒の値を出していなければfreqLinkRead()はNaNを返す。
+// 値は秒の変わり目から約0.1〜1秒遅れて出る(区切りの報告の次の報告を待つため)ので、余裕を持たせている
 constexpr uint32_t FREQLINK_STALE_MS = 3000;
 
 // freqLinkEnd()後はSerialを止めず(診断出力と兼用のため)、受信バイトを読み捨てる
@@ -26,12 +29,14 @@ bool s_active = false;
 char   s_lineBuf[LINE_BUF_SIZE];
 size_t s_lineLen = 0;
 
-float    s_lastFreq   = NAN;
-uint32_t s_lastFreqX10000 = 0;
+FreqWindower s_windower;
+
+FreqLinkLineTap s_lineTap = nullptr;
+
+float    s_lastFreq    = NAN;
 uint32_t s_lastFreqMs  = 0;
-uint32_t s_frameCount  = 0;
+uint32_t s_reportCount = 0;
 uint32_t s_errorCount  = 0;
-uint16_t s_lastRejectedCount = 0;
 
 uint32_t s_tcxoErrorCount   = 0;
 uint32_t s_lastTcxoErrorMs  = 0;
@@ -41,28 +46,35 @@ uint32_t s_noSignalErrorCount  = 0;
 uint32_t s_lastNoSignalErrorMs = 0;
 FreqLinkNoSignalDiag s_lastNoSignalDiag = {};
 
-uint32_t s_rejectedTotal = 0;
+uint32_t s_lastReportOverrun = 0;
 
-// 直近FRAME_HISTORY件の有効フレームの値(freq_x10000)。s_frameCount(=そのフレームの通し番号+1)で引く。
-// main.cppのload()が「前回の処理以降に届いたフレーム」を1件ずつ取り出すために使う。
-constexpr uint32_t FRAME_HISTORY = 8;
-uint32_t s_frameHistory[FRAME_HISTORY] = {};
+uint32_t s_bootCount = 0;
+FreqLinkBootLine s_lastBoot = {};
 
-uint32_t s_bootCount          = 0;
-uint32_t s_lastBootClockHz    = 0;
-uint32_t s_lastBootIcf        = 0;
-uint32_t s_lastBootTargetSamples = 0;
-char     s_lastBootRst[24]       = ""; // 直近のBOOT行のrst=(リセット原因、例"por")。無ければ空文字列
-
-// PVD low行: CH32V003側のcntはCH32V003の再起動で0に戻るので、ESP8266側で増分を積算して
+// S行のrej/pvdはCH32V003起動後の累計で、CH32V003の再起動で0に戻る。ESP8266側で増分を積算して
 // 「ESP8266起動以降の累計」にする(statusの他の累計カウンタと意味をそろえるため)。
-// 直近に受けたcnt(BOOT行を受けたら0に戻す)。PVD_CNT_UNKNOWNはESP8266起動後まだ基準が無い状態:
-// ESP8266だけが再起動した(CH32V003は動き続けている)場合、最初に受けた行のcntにはESP8266起動前の
-// 分も含まれるので、そのまま足すと二重に数えてしまう。行はcntが増えた直後(1秒以内)にしか送られない
-// ので、最初の1行は「1回増えた」とだけ数える(同じ1秒に複数回あった分は数え漏れるが、二重計上よりよい)
-constexpr uint32_t PVD_CNT_UNKNOWN = 0xFFFFFFFFu;
-uint32_t s_pvdLastCnt = PVD_CNT_UNKNOWN;
-uint32_t s_pvdTotal   = 0;
+// CNT_UNKNOWNはESP8266起動後まだ基準が無い状態: ESP8266だけが再起動した(CH32V003は動き続けている)場合、
+// 最初のS行の値にはESP8266起動前の分も含まれるので、最初の1行は基準にするだけで足さない。
+// 値が減ったら(BOOT行を取りこぼしたままCH32V003が再起動した)、再起動後の値をそのまま足す。
+constexpr uint32_t CNT_UNKNOWN = 0xFFFFFFFFu;
+uint32_t s_rejLast = CNT_UNKNOWN;
+uint32_t s_pvdLast = CNT_UNKNOWN;
+uint32_t s_rejectedTotal = 0;
+uint32_t s_pvdTotal      = 0;
+
+// 入力がLowだった幅(S行のlwn/lws/lwmin/lwmax)。freqLinkTakeLowWidth()で取り出すまで積算する。
+// lwx(幅を測れなかった周期、CH32V003起動後の累計)はrejと同じく増分を積算する。lwxは0のとき送られないので、
+// 来なかったS行は0とみなす(CH32V003が再起動して0に戻ったときも、BOOT行で基準を0にしている)。
+FreqLinkLowWidth s_lowWidth = {};
+uint32_t s_lwxLast  = CNT_UNKNOWN;
+uint32_t s_lwxTotal = 0;
+
+void accumulate(uint32_t v, uint32_t *last, uint32_t *total) {
+  if (*last != CNT_UNKNOWN) {
+    *total += (v >= *last) ? (v - *last) : v;
+  }
+  *last = v;
+}
 
 // hasOverrun()/hasRxError()は呼ぶとフラグがクリアされる仕様なので、freqLinkLoop()から毎回
 // ポーリングして積算する。フラグなので、1回のポーリング間に複数回起きても1回として数える。
@@ -73,18 +85,14 @@ void resetLineBuf() {
   s_lineLen = 0;
 }
 
-// 既知の行頭プレフィックス。frameは数字・空白・大文字16進のみで構成されるため、
-// これらの文字列が偶然フレームの中に出現することはない。
-// 改行バイトの欠落で2つの行が連結されてしまった場合に、先頭以外の位置にこれらのプレフィックスが
-// 見つかれば、そこから新しいメッセージが始まっていると判断して再同期する
-// (「化けたフレーム1個のせいで以降の受信が壊れないように」というPROTOCOL.mdの方針を、
-// 改行欠落によるオーバーフロー時にも実効的に保つための仕組み)。
-constexpr const char *kResyncPrefixes[] = {"ERR ", "BOOT ", "PVD "};
+// 既知の行頭。チェックサム付きの行(R・S)の中身は数字・空白・小文字の"key="だけなので、これらが偶然
+// 行の途中に出ることはない("ERR "の中の"R "は、"ERR "自体の方が先に見つかる)。
+// 改行バイトの欠落で2つの行が連結された場合や、CH32V003の電源断の間のゴミの直後に行が続いた場合に、
+// 先頭以外の位置にこれらが見つかれば、そこから新しい行が始まっているとみなして読み直す。
+constexpr const char *kResyncPrefixes[] = {"R ", "S ", "ERR ", "BOOT "};
 constexpr size_t      kResyncPrefixCount = sizeof(kResyncPrefixes) / sizeof(kResyncPrefixes[0]);
 
-// buf[1..len)の範囲で既知プレフィックスの出現を探す(先頭=0は今回の行の開始位置であり、
-// それ自体がプレフィックス一致していれば元々パース側で受理されているはずなので、
-// 探索対象から除外する)。見つかればその開始位置を返し、無ければSIZE_MAXを返す。
+// buf[1..len)の範囲で既知の行頭を探す。見つかればその位置、無ければSIZE_MAX。
 size_t findResyncOffset(const char *buf, size_t len) {
   for (size_t pos = 1; pos < len; pos++) {
     for (size_t p = 0; p < kResyncPrefixCount; p++) {
@@ -99,6 +107,43 @@ size_t findResyncOffset(const char *buf, size_t len) {
 
 // 1行分(line[0..len))を既知の形式として解釈する。どれにも一致しなければfalse。
 bool dispatchLine(const char *line, size_t len) {
+  uint32_t seg, n, ts;
+  if (freqLinkParseReport(line, len, &seg, &n, &ts)) {
+    s_windower.add(seg, n, ts, (int64_t)micros64());
+    s_reportCount++;
+    return true;
+  }
+
+  FreqLinkStatusLine st;
+  if (freqLinkParseStatus(line, len, &st)) {
+    if (st.haveRej) {
+      accumulate(st.rej, &s_rejLast, &s_rejectedTotal);
+    }
+    if (st.havePvd) {
+      accumulate(st.pvd, &s_pvdLast, &s_pvdTotal);
+    }
+    if (st.haveRovr) {
+      s_lastReportOverrun = st.rovr;
+    }
+    if (st.haveLw) {
+      if (s_lowWidth.n == 0 || st.lwmin < s_lowWidth.min) {
+        s_lowWidth.min = st.lwmin;
+      }
+      if (st.lwmax > s_lowWidth.max) {
+        s_lowWidth.max = st.lwmax;
+      }
+      s_lowWidth.n += st.lwn;
+      s_lowWidth.sum += st.lws;
+    }
+    accumulate(st.haveLwx ? st.lwx : 0, &s_lwxLast, &s_lwxTotal);
+    if (st.nosig) {
+      s_noSignalErrorCount++;
+      s_lastNoSignalErrorMs = millis();
+      s_lastNoSignalDiag = st.diag;
+    }
+    return true;
+  }
+
   uint32_t clockHz;
   if (freqLinkParseTcxoError(line, len, &clockHz)) {
     s_tcxoErrorCount++;
@@ -107,58 +152,17 @@ bool dispatchLine(const char *line, size_t len) {
     return true;
   }
 
-  FreqLinkNoSignalDiag diag;
-  if (freqLinkParseNoSignalError(line, len, &diag)) {
-    s_noSignalErrorCount++;
-    s_lastNoSignalErrorMs = millis();
-    s_lastNoSignalDiag = diag;
-    return true;
-  }
-
-  uint32_t clockHzBoot, icf, targetSamples;
-  if (freqLinkParseBootAnnounce(line, len, &clockHzBoot, &icf, &targetSamples, s_lastBootRst, sizeof(s_lastBootRst))) {
+  FreqLinkBootLine boot;
+  if (freqLinkParseBootAnnounce(line, len, &boot)) {
     s_bootCount++;
-    s_lastBootClockHz       = clockHzBoot;
-    s_lastBootIcf            = icf;
-    s_lastBootTargetSamples = targetSamples;
-    s_pvdLastCnt            = 0; // CH32V003が再起動したのでPVDのcntも0から数え直される
-    return true;
-  }
-
-  uint32_t pvdCnt, pvdNow;
-  if (freqLinkParsePvdLow(line, len, &pvdCnt, &pvdNow)) {
-    // 通常はcntが増えた分を足す。cntが減っていたら(BOOT行を取りこぼしたままCH32V003が再起動した)
-    // 再起動後の値をそのまま足す
-    if (s_pvdLastCnt == PVD_CNT_UNKNOWN) {
-      s_pvdTotal += 1;
-    } else {
-      s_pvdTotal += (pvdCnt >= s_pvdLastCnt) ? (pvdCnt - s_pvdLastCnt) : pvdCnt;
-    }
-    s_pvdLastCnt = pvdCnt;
-    (void)pvdNow;
-    return true;
-  }
-
-  uint32_t freqX10000;
-  uint16_t sampleCount;
-  uint16_t rejectedCount;
-  if (freqLinkParseFrame(line, len, &freqX10000, &sampleCount, &rejectedCount)) {
-    s_lastFreq  = (float)freqX10000 / 10000.0f;
-    s_lastFreqX10000 = freqX10000;
-    s_lastFreqMs = millis();
-    s_frameHistory[s_frameCount % FRAME_HISTORY] = freqX10000;
-    s_frameCount++;
-    s_lastRejectedCount = rejectedCount;
-    s_rejectedTotal += rejectedCount;
-    (void)sampleCount; // 現状は診断以上の用途は無いが、契約上は将来変わりうるので保持だけしておく
+    s_lastBoot = boot;
+    s_rejLast = 0; // CH32V003が再起動したので累計も0から数え直される
+    s_pvdLast = 0;
+    s_lwxLast = 0;
+    s_windower.onBoot(boot.tickHz); // tick=が無ければ今の値(既定1.5MHz)のまま
     return true;
   }
   return false;
-}
-
-// frameに現れうる文字(数字・空白・大文字16進)か
-bool isFrameChar(char c) {
-  return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || c == ' ';
 }
 
 void handleLine() {
@@ -166,6 +170,9 @@ void handleLine() {
   size_t len = s_lineLen;
   if (len > 0 && s_lineBuf[len - 1] == '\r') {
     len--;
+  }
+  if (s_lineTap != nullptr) {
+    s_lineTap(s_lineBuf, len);
   }
 
   if (!dispatchLine(s_lineBuf, len)) {
@@ -180,36 +187,38 @@ void handleLine() {
     // 【2026-11-17】CH32V003の電源が落ちる/立ち上がる間はTX線が不定になり、改行の無いゴミ
     // (0x00・フレーミングエラー等)が受信される。その直後のBOOT行がゴミと連結された1行になり、
     // 行全体を捨てていたためch32v_bootが送られなかった(3.3V抜き差し試験で実測)。行頭以外に
-    // 既知のプレフィックスがあればそこから、無ければ最後のframe外の文字の直後から解釈し直す
-    // (frameはチェックサム付きなので、切り出し位置を誤っても誤受理はしない)。
+    // 既知の行頭があれば、そこから解釈し直す。
     size_t resyncAt = findResyncOffset(s_lineBuf, len);
-    if (resyncAt == (size_t)-1) {
-      resyncAt = len;
-      while (resyncAt > 0 && isFrameChar(s_lineBuf[resyncAt - 1])) {
-        resyncAt--;
-      }
-      if (resyncAt == 0) {
-        return; // 全体がframeの文字だけで構成されている=単に壊れたframe
-      }
-    }
-    if (resyncAt < len && dispatchLine(s_lineBuf + resyncAt, len - resyncAt)) {
+    if (resyncAt != (size_t)-1 && dispatchLine(s_lineBuf + resyncAt, len - resyncAt)) {
       Serial.print(F("LERR resync ok at="));
       Serial.println(resyncAt);
     }
   }
 }
 
+struct EmitCtx {
+  FreqWindower::EmitFn fn;
+  void *ctx;
+};
+
+void onEmit(int64_t t, uint32_t freqX10000, void *ctx) {
+  s_lastFreq = (float)freqX10000 / 10000.0f;
+  s_lastFreqMs = millis();
+  if (s_lastFreqMs == 0) {
+    s_lastFreqMs = 1; // 0は「まだ一度も出していない」の意味に使っている
+  }
+  EmitCtx *e = static_cast<EmitCtx *>(ctx);
+  e->fn(t, freqX10000, e->ctx);
+}
+
 } // namespace
 
-// 累計カウンタ(frames/lerr/各エラー数/boot/UART/rejected累計)はここでは0に戻さない。
-// WiFi再接続のたびにfreqLinkBegin()が呼ばれるため、ここで戻すとMQTTのstatusトピックで
-// 「ESP8266起動以降の累計」として扱えなくなる。
+// 累計カウンタ(reports/lerr/各エラー数/boot/UART/rejected累計)はここでは0に戻さない。
+// WiFi再接続のたびにfreqLinkBegin()が呼ばれても、MQTTのstatusトピックで「ESP8266起動以降の累計」として扱えるように。
 void freqLinkBegin() {
   resetLineBuf();
-  s_lastFreq  = NAN;
-  s_lastFreqX10000 = 0;
+  s_lastFreq = NAN;
   s_lastFreqMs = 0;
-  s_lastRejectedCount = 0;
   s_lastTcxoErrorMs = 0;
   s_lastNoSignalErrorMs = 0;
   s_active = true;
@@ -217,6 +226,10 @@ void freqLinkBegin() {
 
 void freqLinkEnd() {
   s_active = false;
+}
+
+void freqLinkSetLineTap(FreqLinkLineTap tap) {
+  s_lineTap = tap;
 }
 
 void freqLinkLoop() {
@@ -240,11 +253,9 @@ void freqLinkLoop() {
     }
 
     if (s_lineLen >= LINE_BUF_SIZE) {
-      // 改行が来ないまま溢れた = 典型的には途中の改行バイトが化け/欠落して2行分以上が
-      // 連結された状態。先頭以外に既知のプレフィックスが見つかれば、そこから新しい
-      // メッセージが始まっているとみなし、それより前の壊れた分だけを捨てて再同期する
-      // (見つからなければ従来通り全体を捨てる)。
-      // オーバーフローした時点までの内容を出す(lerrと同じくシリアルでの確認用)。
+      // 改行が来ないまま溢れた = 典型的には途中の改行バイトが化け/欠落して2行分以上が連結された状態。
+      // 先頭以外に既知の行頭が見つかれば、そこから新しい行が始まっているとみなし、それより前の
+      // 壊れた分だけを捨てる(見つからなければ全体を捨てる)。
       Serial.print(F("LERR overflow len="));
       Serial.print(s_lineLen);
       Serial.print(F(" content=["));
@@ -267,30 +278,43 @@ void freqLinkLoop() {
   }
 }
 
+size_t freqLinkEmitSeconds(int64_t monoToRealUs, int64_t realNowUs, FreqWindower::EmitFn fn, void *ctx) {
+  EmitCtx e = {fn, ctx};
+  return s_windower.emit(monoToRealUs, realNowUs, onEmit, &e);
+}
+
+void freqLinkRebase(int64_t offsetUs) {
+  s_windower.rebase(offsetUs);
+}
+
+const FreqWindowStats &freqLinkWindowStats() {
+  return s_windower.stats();
+}
+
 float freqLinkRead() {
   if (s_lastFreqMs == 0) {
-    return NAN; // まだ一度も有効フレームを受信していない
+    return NAN; // まだ一度も1秒の値を出していない
   }
   if ((uint32_t)(millis() - s_lastFreqMs) > FREQLINK_STALE_MS) {
-    return NAN; // 一定時間フレームが来ていない
+    return NAN; // 一定時間出していない(信号断・CH32V003の停止など)
   }
   return s_lastFreq;
 }
 
-uint32_t freqLinkReadFixedPoint() {
-  return s_lastFreqX10000;
-}
-
-uint32_t freqLinkFrameCount() {
-  return s_frameCount;
+uint32_t freqLinkReportCount() {
+  return s_reportCount;
 }
 
 uint32_t freqLinkErrorCount() {
   return s_errorCount;
 }
 
-uint16_t freqLinkLastRejectedCount() {
-  return s_lastRejectedCount;
+uint32_t freqLinkRejectedTotal() {
+  return s_rejectedTotal;
+}
+
+uint32_t freqLinkLastReportOverrun() {
+  return s_lastReportOverrun;
 }
 
 bool freqLinkTcxoErrorActive() {
@@ -323,24 +347,24 @@ FreqLinkNoSignalDiag freqLinkLastNoSignalDiag() {
   return s_lastNoSignalDiag;
 }
 
-uint32_t freqLinkRejectedTotal() {
-  return s_rejectedTotal;
-}
-
 uint32_t freqLinkBootCount() {
   return s_bootCount;
 }
 
 uint32_t freqLinkLastBootClockHz() {
-  return s_lastBootClockHz;
+  return s_lastBoot.clockHz;
 }
 
 uint32_t freqLinkLastBootIcf() {
-  return s_lastBootIcf;
+  return s_lastBoot.icf;
 }
 
 uint32_t freqLinkLastBootTargetSamples() {
-  return s_lastBootTargetSamples;
+  return s_lastBoot.targetSamples;
+}
+
+const char *freqLinkLastBootRst() {
+  return s_lastBoot.rst;
 }
 
 uint32_t freqLinkUartOverrunCount() {
@@ -351,19 +375,20 @@ uint32_t freqLinkUartRxErrorCount() {
   return s_uartRxErrorCount;
 }
 
-const char *freqLinkLastBootRst() {
-  return s_lastBootRst;
+FreqLinkLowWidth freqLinkTakeLowWidth() {
+  FreqLinkLowWidth r = s_lowWidth;
+  s_lowWidth = {};
+  return r;
+}
+
+uint32_t freqLinkLowWidthExcludedTotal() {
+  return s_lwxTotal;
+}
+
+uint32_t freqLinkTickHz() {
+  return s_windower.tickHz();
 }
 
 uint32_t freqLinkPvdLowTotal() {
   return s_pvdTotal;
-}
-
-bool freqLinkFrameBySeq(uint32_t seq, uint32_t *outFreqX10000) {
-  // seqは0始まりの通し番号。まだ届いていないか、古すぎて履歴から消えたものはfalse
-  if (seq >= s_frameCount || s_frameCount - seq > FRAME_HISTORY) {
-    return false;
-  }
-  *outFreqX10000 = s_frameHistory[seq % FRAME_HISTORY];
-  return true;
 }

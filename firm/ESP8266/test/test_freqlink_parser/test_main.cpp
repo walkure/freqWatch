@@ -1,440 +1,206 @@
-// FreqLinkParser(CH32V003センサーのUARTフレーム解析)のユニットテスト。
-// フレーム契約: ../../CH32V003/PROTOCOL.md
+// FreqLinkParser(CH32V003センサーのUARTの行の解析)のユニットテスト。
+// 形式: ../../CH32V003/PROTOCOL.md
 //
 // 実行: pio test -e native
-// (ESP8266/Arduino APIに依存しないネイティブ環境でのみビルドされる。
-//  esp8266/esp8285環境では実機が無いと実行できないので対象外にしている)
+// (ESP8266/Arduino APIに依存しないネイティブ環境でのみビルドされる)
+// チェックサムの期待値は、CH32V003側のテスト(../../CH32V003/test/test_freqlinkframe)と
+// Python送信(../../CH32V003/host/freqlink.py の checksum())で計算したもの。
 
 #include <string.h>
 #include <unity.h>
 
 #include "../../src/FreqLinkParser.h"
 
-namespace {
-
-void expectParseOk(const char *line, uint32_t expectFreq, uint16_t expectSample, uint16_t expectRejected) {
-  uint32_t freq          = 0;
-  uint16_t sampleCount   = 0;
-  uint16_t rejectedCount = 0;
-  bool     ok            = freqLinkParseFrame(line, strlen(line), &freq, &sampleCount, &rejectedCount);
-
-  TEST_ASSERT_TRUE_MESSAGE(ok, line);
-  TEST_ASSERT_EQUAL_UINT32(expectFreq, freq);
-  TEST_ASSERT_EQUAL_UINT16(expectSample, sampleCount);
-  TEST_ASSERT_EQUAL_UINT16(expectRejected, rejectedCount);
-}
-
-void expectParseFail(const char *line) {
-  uint32_t freq          = 0;
-  uint16_t sampleCount   = 0;
-  uint16_t rejectedCount = 0;
-  bool     ok            = freqLinkParseFrame(line, strlen(line), &freq, &sampleCount, &rejectedCount);
-
-  TEST_ASSERT_FALSE_MESSAGE(ok, line);
-}
-
-} // namespace
-
 void setUp(void) {}
 void tearDown(void) {}
 
-// --- 正常系(CH32V003側FreqLinkFrameのテストと同じ値・同じチェックサムで突き合わせてある) ---
+// --- freqLinkParseReport ---
 
-void test_valid_frame_from_protocol_example(void) {
-  expectParseOk("499876 50 0 18", 499876u, 50u, 0u);
+void expectReport(const char *line, uint32_t seg, uint32_t n, uint32_t ts) {
+  uint32_t s = 0, nn = 0, t = 0;
+  TEST_ASSERT_TRUE_MESSAGE(freqLinkParseReport(line, strlen(line), &s, &nn, &t), line);
+  TEST_ASSERT_EQUAL_UINT32(seg, s);
+  TEST_ASSERT_EQUAL_UINT32(n, nn);
+  TEST_ASSERT_EQUAL_UINT32(ts, t);
 }
 
-void test_valid_frame_zero_values(void) {
-  expectParseOk("0 0 0 10", 0u, 0u, 0u);
+void expectReportFail(const char *line) {
+  uint32_t s = 0, nn = 0, t = 0;
+  TEST_ASSERT_FALSE_MESSAGE(freqLinkParseReport(line, strlen(line), &s, &nn, &t), line);
 }
 
-void test_valid_frame_large_values(void) {
-  expectParseOk("600000 100 3 24", 600000u, 100u, 3u);
+void test_report_valid_lines_from_firmware_tests(void) {
+  expectReport("R 1 0 0 63", 1u, 0u, 0u);
+  expectReport("R 3 120 4294967295 5F", 3u, 120u, 4294967295u);
+  expectReport("R 4294967295 4294967295 4294967295 5F", 4294967295u, 4294967295u, 4294967295u);
+  expectReport("R 1 6 1000 54", 1u, 6u, 1000u);
 }
 
-void test_valid_frame_max_sample_count(void) {
-  expectParseOk("123456 65535 7 20", 123456u, 65535u, 7u);
+void test_report_accepts_lowercase_checksum(void) {
+  expectReport("R 3 120 4294967295 5f", 3u, 120u, 4294967295u);
 }
 
-void test_valid_frame_single_digit_sample(void) {
-  expectParseOk("50000 1 1 15", 50000u, 1u, 1u);
+void test_report_rejects_bad_lines(void) {
+  expectReportFail("R 1 0 0 64");                 // チェックサム不一致
+  expectReportFail("R 3 120 72");                 // 欄が足りない(チェックサムは正しい)
+  expectReportFail("R 3 120 99 7 45");            // 欄が多い(チェックサムは正しい)
+  expectReportFail("R 1 0 0 6");                  // チェックサムが1桁
+  expectReportFail("R 1 0 0 GG");
+  expectReportFail("R 1 0 4294967296 63");        // uint32超え
+  expectReportFail("S rej=0 pvd=0 rovr=0 nosig=0 09");
+  expectReportFail("499876 50 0 18");             // 旧形式のフレーム
+  expectReportFail("");
+  expectReportFail("R");
 }
 
-void test_valid_frame_max_values(void) {
-  expectParseOk("4294967295 65535 65535 2D", 4294967295u, 65535u, 65535u);
+// --- freqLinkParseStatus ---
+
+void test_status_normal(void) {
+  const char *line = "S rej=0 pvd=0 rovr=0 nosig=0 09";
+  FreqLinkStatusLine st;
+  TEST_ASSERT_TRUE(freqLinkParseStatus(line, strlen(line), &st));
+  TEST_ASSERT_TRUE(st.haveRej && st.havePvd && st.haveRovr);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.rej);
+  TEST_ASSERT_FALSE(st.nosig);
+  TEST_ASSERT_FALSE(st.diag.valid);
 }
 
-void test_valid_frame_accepts_lowercase_checksum(void) {
-  // チェックサムの16進表記は大文字が契約だが、パーサ自体は小文字も受け付ける(寛容な実装)
-  expectParseOk("499876 50 0 18", 499876u, 50u, 0u);
-  expectParseOk("0 0 0 10", 0u, 0u, 0u);
+void test_status_nosig_with_diag(void) {
+  const char *line = "S rej=12 pvd=3 rovr=1 nosig=1 sc=120 th=114 oc=99999 lco=99879 hp=1 65";
+  FreqLinkStatusLine st;
+  TEST_ASSERT_TRUE(freqLinkParseStatus(line, strlen(line), &st));
+  TEST_ASSERT_EQUAL_UINT32(12u, st.rej);
+  TEST_ASSERT_EQUAL_UINT32(3u, st.pvd);
+  TEST_ASSERT_EQUAL_UINT32(1u, st.rovr);
+  TEST_ASSERT_TRUE(st.nosig);
+  TEST_ASSERT_TRUE(st.diag.valid);
+  TEST_ASSERT_EQUAL_UINT32(120u, st.diag.sinceCapture);
+  TEST_ASSERT_EQUAL_UINT32(114u, st.diag.threshold);
+  TEST_ASSERT_EQUAL_UINT32(99999u, st.diag.overflowCount);
+  TEST_ASSERT_EQUAL_UINT32(99879u, st.diag.lastCaptureOverflowCount);
+  TEST_ASSERT_EQUAL_UINT32(1u, st.diag.havePrev);
 }
 
-// --- チェックサム不一致 ---
-
-void test_rejects_wrong_checksum(void) {
-  expectParseFail("499876 50 0 19"); // 正しくは18
-  expectParseFail("499876 50 0 00");
+void test_status_unknown_keys_and_missing_keys(void) {
+  // 未知のキーは読み飛ばす。rovrが無い(古い/別の送り手)
+  const char *a = "S rej=5 pvd=2 nosig=1 sc=120 th=114 oc=999 lco=879 hp=1 future=7 48";
+  FreqLinkStatusLine st;
+  TEST_ASSERT_TRUE(freqLinkParseStatus(a, strlen(a), &st));
+  TEST_ASSERT_FALSE(st.haveRovr);
+  TEST_ASSERT_TRUE(st.diag.valid);
+  // 判定値が揃っていなければvalid=false
+  const char *b = "S rej=1 nosig=1 sc=1 th=2 7D";
+  TEST_ASSERT_TRUE(freqLinkParseStatus(b, strlen(b), &st));
+  TEST_ASSERT_TRUE(st.nosig);
+  TEST_ASSERT_FALSE(st.diag.valid);
+  TEST_ASSERT_FALSE(st.havePvd);
+  // 値が数字でないキーは無かったことにする
+  const char *c = "S rej=x pvd=3 nosig=0 76";
+  TEST_ASSERT_TRUE(freqLinkParseStatus(c, strlen(c), &st));
+  TEST_ASSERT_FALSE(st.haveRej);
+  TEST_ASSERT_EQUAL_UINT32(3u, st.pvd);
 }
 
-// --- フォーマット異常 ---
-
-void test_rejects_missing_checksum_token(void) {
-  expectParseFail("499876 50 0");
-  expectParseFail("499876 50 0 ");
+void test_status_low_width(void) {
+  // Lowの幅(2026-12追加)。4項目が揃ったときだけhaveLw
+  const char *a = "S rej=0 pvd=0 rovr=0 nosig=0 lwn=58 lws=644670 lwmin=11100 lwmax=11130 lwx=3 4E";
+  FreqLinkStatusLine st;
+  TEST_ASSERT_TRUE(freqLinkParseStatus(a, strlen(a), &st));
+  TEST_ASSERT_TRUE(st.haveLw);
+  TEST_ASSERT_EQUAL_UINT32(58u, st.lwn);
+  TEST_ASSERT_EQUAL_UINT32(644670u, st.lws);
+  TEST_ASSERT_EQUAL_UINT32(11100u, st.lwmin);
+  TEST_ASSERT_EQUAL_UINT32(11130u, st.lwmax);
+  TEST_ASSERT_TRUE(st.haveLwx);
+  TEST_ASSERT_EQUAL_UINT32(3u, st.lwx);
+  // 欠けていればhaveLw=falseで値は0
+  const char *b = "S rej=0 pvd=0 rovr=0 nosig=0 lwn=58 lws=644670 1E";
+  TEST_ASSERT_TRUE(freqLinkParseStatus(b, strlen(b), &st));
+  TEST_ASSERT_FALSE(st.haveLw);
+  TEST_ASSERT_EQUAL_UINT32(0u, st.lwn);
+  TEST_ASSERT_FALSE(st.haveLwx);
+  // 古いCH32V003(項目なし)
+  const char *c = "S rej=0 pvd=0 rovr=0 nosig=0 09";
+  TEST_ASSERT_TRUE(freqLinkParseStatus(c, strlen(c), &st));
+  TEST_ASSERT_FALSE(st.haveLw);
+  TEST_ASSERT_FALSE(st.haveLwx);
 }
 
-void test_rejects_no_spaces(void) {
-  expectParseFail("4998765008");
+void test_status_rejects_bad_checksum(void) {
+  const char *line = "S rej=0 pvd=0 rovr=0 nosig=0 08";
+  FreqLinkStatusLine st;
+  TEST_ASSERT_FALSE(freqLinkParseStatus(line, strlen(line), &st));
+  const char *r = "R 1 0 0 63";
+  TEST_ASSERT_FALSE(freqLinkParseStatus(r, strlen(r), &st));
 }
 
-void test_rejects_empty_freq_token(void) {
-  expectParseFail(" 50 0 08");
-}
+// --- freqLinkParseTcxoError ---
 
-void test_rejects_empty_sample_token(void) {
-  expectParseFail("499876  0 08"); // freqとrejectedの間がスペース2個(sampleが空)
-}
-
-void test_rejects_empty_rejected_token(void) {
-  expectParseFail("499876 50  08"); // sampleとchecksumの間がスペース2個(rejectedが空)
-}
-
-void test_rejects_non_numeric_freq(void) {
-  // チェックサム自体は正しい値にしてあるので、数値検証で弾かれていることを確認できる
-  expectParseFail("abc 50 0 75");
-}
-
-void test_rejects_non_numeric_sample(void) {
-  // チェックサム自体は正しい値にしてあるので、数値検証で弾かれていることを確認できる
-  expectParseFail("499876 xx 0 1D");
-}
-
-void test_rejects_non_numeric_rejected(void) {
-  // チェックサム自体は正しい値にしてあるので、数値検証で弾かれていることを確認できる
-  expectParseFail("499876 50 xx 28");
-}
-
-void test_rejects_checksum_wrong_length(void) {
-  expectParseFail("0 0 0 0");   // 1桁
-  expectParseFail("0 0 0 000"); // 3桁
-}
-
-void test_rejects_checksum_non_hex(void) {
-  expectParseFail("0 0 0 GG");
-}
-
-void test_rejects_trailing_extra_token(void) {
-  expectParseFail("499876 50 0 18 extra");
-}
-
-void test_rejects_freq_overflow(void) {
-  // uint32_tの範囲を超える(11桁)。チェックサム自体は正しい値にしてあるので、
-  // 桁溢れチェックで弾かれていることを確認できる
-  expectParseFail("99999999999 50 0 2C");
-}
-
-void test_rejects_sample_count_over_uint16_max(void) {
-  // sample_countは65535が上限。65536は本来送信され得ないが、パーサ側でも弾く。
-  // チェックサム自体は正しい値にしてあるので、範囲チェックで弾かれていることを確認できる
-  expectParseFail("0 65536 0 13");
-}
-
-void test_rejects_rejected_count_over_uint16_max(void) {
-  // rejected_countも65535が上限。チェックサム自体は正しい値にしてあるので、
-  // 範囲チェックで弾かれていることを確認できる
-  expectParseFail("0 0 65536 13");
-}
-
-void test_rejects_empty_line(void) {
-  expectParseFail("");
-}
-
-// --- freqLinkParseTcxoError (CH32V003 main.cのSendTcxoError()が送るERR行) ---
-
-void test_tcxo_error_parses_clock_value(void) {
-  const char *line = "ERR tcxo_lock_failed clk=48000000";
+void test_tcxo_error(void) {
   uint32_t    clockHz = 0;
-  bool        ok      = freqLinkParseTcxoError(line, strlen(line), &clockHz);
-
-  TEST_ASSERT_TRUE(ok);
+  const char *ok = "ERR tcxo_lock_failed clk=48000000";
+  TEST_ASSERT_TRUE(freqLinkParseTcxoError(ok, strlen(ok), &clockHz));
   TEST_ASSERT_EQUAL_UINT32(48000000u, clockHz);
+  const char *bad[] = {"ERR something_else clk=48000000", "ERR tcxo_lock_failed clk=abc", "ERR tcxo_lock_failed clk=",
+                       "R 1 0 0 63"};
+  for (const char *b : bad) {
+    TEST_ASSERT_FALSE_MESSAGE(freqLinkParseTcxoError(b, strlen(b), &clockHz), b);
+  }
 }
 
-void test_tcxo_error_rejects_wrong_prefix(void) {
-  const char *line    = "ERR something_else clk=48000000";
-  uint32_t    clockHz = 0;
-  TEST_ASSERT_FALSE(freqLinkParseTcxoError(line, strlen(line), &clockHz));
+// --- freqLinkParseBootAnnounce ---
+
+void test_boot_new_format(void) {
+  const char *line = "BOOT clk=12000000 icf=15 target=0 rst=por tick=1500000 rep=6";
+  FreqLinkBootLine b;
+  TEST_ASSERT_TRUE(freqLinkParseBootAnnounce(line, strlen(line), &b));
+  TEST_ASSERT_EQUAL_UINT32(12000000u, b.clockHz);
+  TEST_ASSERT_EQUAL_UINT32(15u, b.icf);
+  TEST_ASSERT_EQUAL_UINT32(0u, b.targetSamples);
+  TEST_ASSERT_EQUAL_STRING("por", b.rst);
+  TEST_ASSERT_EQUAL_UINT32(1500000u, b.tickHz);
+  TEST_ASSERT_EQUAL_UINT32(6u, b.reportEvery);
 }
 
-void test_tcxo_error_rejects_frame_line(void) {
-  const char *line    = "499876 50 08";
-  uint32_t    clockHz = 0;
-  TEST_ASSERT_FALSE(freqLinkParseTcxoError(line, strlen(line), &clockHz));
+void test_boot_old_format_and_unknown_keys(void) {
+  FreqLinkBootLine b;
+  const char *old = "BOOT clk=12000000 icf=15 target=0 gate=1000 rst=por+pin";
+  TEST_ASSERT_TRUE(freqLinkParseBootAnnounce(old, strlen(old), &b));
+  TEST_ASSERT_EQUAL_STRING("por+pin", b.rst);
+  TEST_ASSERT_EQUAL_UINT32(0u, b.tickHz);
+  const char *bare = "BOOT clk=12000000 icf=15 target=60";
+  TEST_ASSERT_TRUE(freqLinkParseBootAnnounce(bare, strlen(bare), &b));
+  TEST_ASSERT_EQUAL_UINT32(60u, b.targetSamples);
+  TEST_ASSERT_EQUAL_STRING("", b.rst);
+  const char *longRst = "BOOT clk=1 icf=2 target=3 foo rst=por+pin+sft+iwdg+wwdg+lpwr+xyz";
+  TEST_ASSERT_TRUE(freqLinkParseBootAnnounce(longRst, strlen(longRst), &b));
+  TEST_ASSERT_EQUAL_UINT32(sizeof(b.rst) - 1, strlen(b.rst));
 }
 
-void test_tcxo_error_rejects_non_numeric_clock(void) {
-  const char *line    = "ERR tcxo_lock_failed clk=abc";
-  uint32_t    clockHz = 0;
-  TEST_ASSERT_FALSE(freqLinkParseTcxoError(line, strlen(line), &clockHz));
-}
-
-void test_tcxo_error_rejects_missing_clock(void) {
-  const char *line    = "ERR tcxo_lock_failed clk=";
-  uint32_t    clockHz = 0;
-  TEST_ASSERT_FALSE(freqLinkParseTcxoError(line, strlen(line), &clockHz));
-}
-
-// --- freqLinkParseNoSignalError (CH32V003 main.cのSendNoSignalError()が送るERR行) ---
-
-void test_no_signal_error_matches_bare_line(void) {
-  // 診断値の無い旧形式も受け付ける(valid=false)
-  const char *line = "ERR no_zerocross_signal";
-  FreqLinkNoSignalDiag diag;
-  diag.valid = true;
-  TEST_ASSERT_TRUE(freqLinkParseNoSignalError(line, strlen(line), &diag));
-  TEST_ASSERT_FALSE(diag.valid);
-}
-
-void test_no_signal_error_parses_diag_fields(void) {
-  // CH32V003 main.cのSendNoSignalError()が実際に送る形(実機ログ由来の値)
-  const char *line = "ERR no_zerocross_signal sc=114 th=114 oc=482931 lco=482817 hp=1";
-  FreqLinkNoSignalDiag diag;
-  TEST_ASSERT_TRUE(freqLinkParseNoSignalError(line, strlen(line), &diag));
-  TEST_ASSERT_TRUE(diag.valid);
-  TEST_ASSERT_EQUAL_UINT32(114u, diag.sinceCapture);
-  TEST_ASSERT_EQUAL_UINT32(114u, diag.threshold);
-  TEST_ASSERT_EQUAL_UINT32(482931u, diag.overflowCount);
-  TEST_ASSERT_EQUAL_UINT32(482817u, diag.lastCaptureOverflowCount);
-  TEST_ASSERT_EQUAL_UINT32(1u, diag.havePrev);
-}
-
-void test_no_signal_error_parses_uint32_max(void) {
-  const char *line = "ERR no_zerocross_signal sc=4294967295 th=114 oc=0 lco=1 hp=0";
-  FreqLinkNoSignalDiag diag;
-  TEST_ASSERT_TRUE(freqLinkParseNoSignalError(line, strlen(line), &diag));
-  TEST_ASSERT_TRUE(diag.valid);
-  TEST_ASSERT_EQUAL_UINT32(4294967295u, diag.sinceCapture);
-}
-
-void test_no_signal_error_ignores_unknown_keys(void) {
-  // 将来の項目追加(前方互換)。未知のキーは読み飛ばし、既知の5項目が揃えばvalid
-  const char *line = "ERR no_zerocross_signal sc=5 new=9 th=3 oc=10 lco=5 hp=1 foo";
-  FreqLinkNoSignalDiag diag;
-  TEST_ASSERT_TRUE(freqLinkParseNoSignalError(line, strlen(line), &diag));
-  TEST_ASSERT_TRUE(diag.valid);
-  TEST_ASSERT_EQUAL_UINT32(5u, diag.sinceCapture);
-  TEST_ASSERT_EQUAL_UINT32(3u, diag.threshold);
-}
-
-void test_no_signal_error_missing_field_is_not_valid(void) {
-  // 項目欠け(化けで1項目落ちた等)でもエラー行としては受け付けるが、診断値はvalid=false
-  const char *line = "ERR no_zerocross_signal sc=5 th=3 oc=10 hp=1";
-  FreqLinkNoSignalDiag diag;
-  TEST_ASSERT_TRUE(freqLinkParseNoSignalError(line, strlen(line), &diag));
-  TEST_ASSERT_FALSE(diag.valid);
-}
-
-void test_no_signal_error_non_numeric_field_is_not_valid(void) {
-  const char *line = "ERR no_zerocross_signal sc=5x th=3 oc=10 lco=5 hp=1";
-  FreqLinkNoSignalDiag diag;
-  TEST_ASSERT_TRUE(freqLinkParseNoSignalError(line, strlen(line), &diag));
-  TEST_ASSERT_FALSE(diag.valid);
-}
-
-void test_no_signal_error_rejects_longer_word(void) {
-  const char *line = "ERR no_zerocross_signalXYZ sc=5";
-  FreqLinkNoSignalDiag diag;
-  TEST_ASSERT_FALSE(freqLinkParseNoSignalError(line, strlen(line), &diag));
-}
-
-void test_no_signal_error_rejects_tcxo_error_line(void) {
-  const char *line = "ERR tcxo_lock_failed clk=48000000";
-  FreqLinkNoSignalDiag diag;
-  TEST_ASSERT_FALSE(freqLinkParseNoSignalError(line, strlen(line), &diag));
-}
-
-void test_no_signal_error_rejects_frame_line(void) {
-  const char *line = "499876 50 08";
-  FreqLinkNoSignalDiag diag;
-  TEST_ASSERT_FALSE(freqLinkParseNoSignalError(line, strlen(line), &diag));
-}
-
-// --- freqLinkParseBootAnnounce (CH32V003 main.cのSendBootAnnounce()が送るBOOT行) ---
-
-void test_boot_announce_parses_all_fields(void) {
-  const char *line = "BOOT clk=12000000 icf=15 target=60";
-  uint32_t    clockHz = 0, icf = 0, target = 0;
-  bool        ok = freqLinkParseBootAnnounce(line, strlen(line), &clockHz, &icf, &target);
-
-  TEST_ASSERT_TRUE(ok);
-  TEST_ASSERT_EQUAL_UINT32(12000000u, clockHz);
-  TEST_ASSERT_EQUAL_UINT32(15u, icf);
-  TEST_ASSERT_EQUAL_UINT32(60u, target);
-}
-
-void test_boot_announce_parses_reset_cause(void) {
-  const char *line = "BOOT clk=12000000 icf=15 target=60 rst=por+pin";
-  uint32_t    clockHz = 0, icf = 0, target = 0;
-  char        rst[16] = "x";
-  TEST_ASSERT_TRUE(freqLinkParseBootAnnounce(line, strlen(line), &clockHz, &icf, &target, rst, sizeof(rst)));
-  TEST_ASSERT_EQUAL_UINT32(60u, target);
-  TEST_ASSERT_EQUAL_STRING("por+pin", rst);
-}
-
-void test_boot_announce_without_reset_cause_gives_empty(void) {
-  const char *line = "BOOT clk=12000000 icf=15 target=60";
-  uint32_t    clockHz = 0, icf = 0, target = 0;
-  char        rst[16] = "x";
-  TEST_ASSERT_TRUE(freqLinkParseBootAnnounce(line, strlen(line), &clockHz, &icf, &target, rst, sizeof(rst)));
-  TEST_ASSERT_EQUAL_STRING("", rst);
-}
-
-void test_boot_announce_ignores_unknown_keys_and_truncates_rst(void) {
-  const char *line = "BOOT clk=12000000 icf=15 target=60 foo=1 rst=por+pin+sft+iwdg";
-  uint32_t    clockHz = 0, icf = 0, target = 0;
-  char        rst[8];
-  TEST_ASSERT_TRUE(freqLinkParseBootAnnounce(line, strlen(line), &clockHz, &icf, &target, rst, sizeof(rst)));
-  TEST_ASSERT_EQUAL_STRING("por+pin", rst);
-}
-
-void test_boot_announce_rejects_wrong_prefix(void) {
-  const char *line = "BOOT xlk=12000000 icf=15 target=60";
-  uint32_t    clockHz = 0, icf = 0, target = 0;
-  TEST_ASSERT_FALSE(freqLinkParseBootAnnounce(line, strlen(line), &clockHz, &icf, &target));
-}
-
-void test_boot_announce_rejects_missing_icf_label(void) {
-  const char *line = "BOOT clk=12000000 xcf=15 target=60";
-  uint32_t    clockHz = 0, icf = 0, target = 0;
-  TEST_ASSERT_FALSE(freqLinkParseBootAnnounce(line, strlen(line), &clockHz, &icf, &target));
-}
-
-void test_boot_announce_rejects_missing_target_label(void) {
-  const char *line = "BOOT clk=12000000 icf=15 xarget=60";
-  uint32_t    clockHz = 0, icf = 0, target = 0;
-  TEST_ASSERT_FALSE(freqLinkParseBootAnnounce(line, strlen(line), &clockHz, &icf, &target));
-}
-
-void test_boot_announce_rejects_non_numeric_clock(void) {
-  const char *line = "BOOT clk=abc icf=15 target=60";
-  uint32_t    clockHz = 0, icf = 0, target = 0;
-  TEST_ASSERT_FALSE(freqLinkParseBootAnnounce(line, strlen(line), &clockHz, &icf, &target));
-}
-
-void test_boot_announce_rejects_non_numeric_target(void) {
-  const char *line = "BOOT clk=12000000 icf=15 target=abc";
-  uint32_t    clockHz = 0, icf = 0, target = 0;
-  TEST_ASSERT_FALSE(freqLinkParseBootAnnounce(line, strlen(line), &clockHz, &icf, &target));
-}
-
-void test_boot_announce_rejects_frame_line(void) {
-  const char *line = "499876 50 0 18";
-  uint32_t    clockHz = 0, icf = 0, target = 0;
-  TEST_ASSERT_FALSE(freqLinkParseBootAnnounce(line, strlen(line), &clockHz, &icf, &target));
-}
-
-void test_pvd_low_parses_count_and_now(void) {
-  const char *line = "PVD low cnt=17 now=1";
-  uint32_t    cnt = 0, now = 0;
-  TEST_ASSERT_TRUE(freqLinkParsePvdLow(line, strlen(line), &cnt, &now));
-  TEST_ASSERT_EQUAL_UINT32(17, cnt);
-  TEST_ASSERT_EQUAL_UINT32(1, now);
-}
-
-void test_pvd_low_now_is_optional_and_unknown_keys_ignored(void) {
-  const char *line = "PVD low cnt=3 foo=bar";
-  uint32_t    cnt = 0, now = 9;
-  TEST_ASSERT_TRUE(freqLinkParsePvdLow(line, strlen(line), &cnt, &now));
-  TEST_ASSERT_EQUAL_UINT32(3, cnt);
-  TEST_ASSERT_EQUAL_UINT32(0, now);
-}
-
-void test_pvd_low_rejects_missing_count(void) {
-  const char *line = "PVD low now=0";
-  uint32_t    cnt = 0, now = 0;
-  TEST_ASSERT_FALSE(freqLinkParsePvdLow(line, strlen(line), &cnt, &now));
-}
-
-void test_pvd_low_rejects_bad_values(void) {
-  uint32_t    cnt = 0, now = 0;
-  const char *a = "PVD low cnt=abc now=0";
-  const char *b = "PVD low cnt=1 now=2";
-  const char *c = "PVD lowx cnt=1 now=0";
-  TEST_ASSERT_FALSE(freqLinkParsePvdLow(a, strlen(a), &cnt, &now));
-  TEST_ASSERT_FALSE(freqLinkParsePvdLow(b, strlen(b), &cnt, &now));
-  TEST_ASSERT_FALSE(freqLinkParsePvdLow(c, strlen(c), &cnt, &now));
-}
-
-void test_pvd_low_rejects_frame_and_boot_lines(void) {
-  uint32_t    cnt = 0, now = 0;
-  const char *f = "499876 50 0 18";
-  const char *b = "BOOT clk=12000000 icf=15 target=60 rst=por";
-  TEST_ASSERT_FALSE(freqLinkParsePvdLow(f, strlen(f), &cnt, &now));
-  TEST_ASSERT_FALSE(freqLinkParsePvdLow(b, strlen(b), &cnt, &now));
+void test_boot_rejects_bad_lines(void) {
+  FreqLinkBootLine b;
+  const char *bad[] = {"BOOT xlk=12000000 icf=15 target=60", "BOOT clk=12000000 xcf=15 target=60",
+                       "BOOT clk=12000000 icf=15 xarget=60", "BOOT clk=abc icf=15 target=60",
+                       "BOOT clk=12000000 icf=15 target=abc", "BOOT clk=12000000 icf=15", "BOOTclk=1 icf=2 target=3",
+                       "R 1 0 0 63"};
+  for (const char *l : bad) {
+    TEST_ASSERT_FALSE_MESSAGE(freqLinkParseBootAnnounce(l, strlen(l), &b), l);
+  }
 }
 
 int main(int argc, char **argv) {
   UNITY_BEGIN();
-
-  RUN_TEST(test_valid_frame_from_protocol_example);
-  RUN_TEST(test_valid_frame_zero_values);
-  RUN_TEST(test_valid_frame_large_values);
-  RUN_TEST(test_valid_frame_max_sample_count);
-  RUN_TEST(test_valid_frame_single_digit_sample);
-  RUN_TEST(test_valid_frame_max_values);
-  RUN_TEST(test_valid_frame_accepts_lowercase_checksum);
-
-  RUN_TEST(test_rejects_wrong_checksum);
-
-  RUN_TEST(test_rejects_missing_checksum_token);
-  RUN_TEST(test_rejects_no_spaces);
-  RUN_TEST(test_rejects_empty_freq_token);
-  RUN_TEST(test_rejects_empty_sample_token);
-  RUN_TEST(test_rejects_empty_rejected_token);
-  RUN_TEST(test_rejects_non_numeric_freq);
-  RUN_TEST(test_rejects_non_numeric_sample);
-  RUN_TEST(test_rejects_non_numeric_rejected);
-  RUN_TEST(test_rejects_checksum_wrong_length);
-  RUN_TEST(test_rejects_checksum_non_hex);
-  RUN_TEST(test_rejects_trailing_extra_token);
-  RUN_TEST(test_rejects_freq_overflow);
-  RUN_TEST(test_rejects_sample_count_over_uint16_max);
-  RUN_TEST(test_rejects_rejected_count_over_uint16_max);
-  RUN_TEST(test_rejects_empty_line);
-
-  RUN_TEST(test_tcxo_error_parses_clock_value);
-  RUN_TEST(test_tcxo_error_rejects_wrong_prefix);
-  RUN_TEST(test_tcxo_error_rejects_frame_line);
-  RUN_TEST(test_tcxo_error_rejects_non_numeric_clock);
-  RUN_TEST(test_tcxo_error_rejects_missing_clock);
-
-  RUN_TEST(test_no_signal_error_matches_bare_line);
-  RUN_TEST(test_no_signal_error_parses_diag_fields);
-  RUN_TEST(test_no_signal_error_parses_uint32_max);
-  RUN_TEST(test_no_signal_error_ignores_unknown_keys);
-  RUN_TEST(test_no_signal_error_missing_field_is_not_valid);
-  RUN_TEST(test_no_signal_error_non_numeric_field_is_not_valid);
-  RUN_TEST(test_no_signal_error_rejects_longer_word);
-  RUN_TEST(test_no_signal_error_rejects_tcxo_error_line);
-  RUN_TEST(test_no_signal_error_rejects_frame_line);
-
-  RUN_TEST(test_boot_announce_parses_all_fields);
-  RUN_TEST(test_boot_announce_parses_reset_cause);
-  RUN_TEST(test_boot_announce_without_reset_cause_gives_empty);
-  RUN_TEST(test_boot_announce_ignores_unknown_keys_and_truncates_rst);
-  RUN_TEST(test_boot_announce_rejects_wrong_prefix);
-  RUN_TEST(test_boot_announce_rejects_missing_icf_label);
-  RUN_TEST(test_boot_announce_rejects_missing_target_label);
-  RUN_TEST(test_boot_announce_rejects_non_numeric_clock);
-  RUN_TEST(test_boot_announce_rejects_non_numeric_target);
-  RUN_TEST(test_boot_announce_rejects_frame_line);
-
-  RUN_TEST(test_pvd_low_parses_count_and_now);
-  RUN_TEST(test_pvd_low_now_is_optional_and_unknown_keys_ignored);
-  RUN_TEST(test_pvd_low_rejects_missing_count);
-  RUN_TEST(test_pvd_low_rejects_bad_values);
-  RUN_TEST(test_pvd_low_rejects_frame_and_boot_lines);
-
+  RUN_TEST(test_report_valid_lines_from_firmware_tests);
+  RUN_TEST(test_report_accepts_lowercase_checksum);
+  RUN_TEST(test_report_rejects_bad_lines);
+  RUN_TEST(test_status_normal);
+  RUN_TEST(test_status_nosig_with_diag);
+  RUN_TEST(test_status_unknown_keys_and_missing_keys);
+  RUN_TEST(test_status_low_width);
+  RUN_TEST(test_status_rejects_bad_checksum);
+  RUN_TEST(test_tcxo_error);
+  RUN_TEST(test_boot_new_format);
+  RUN_TEST(test_boot_old_format_and_unknown_keys);
+  RUN_TEST(test_boot_rejects_bad_lines);
   return UNITY_END();
 }
