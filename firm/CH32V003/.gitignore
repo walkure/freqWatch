@@ -3,3 +3,6 @@
 .vscode/c_cpp_properties.json
 .vscode/launch.json
 .vscode/ipch
+
+# 実機の生ログと解析スクリプト(大きい・地名や環境を含むのでコミットしない)
+records/

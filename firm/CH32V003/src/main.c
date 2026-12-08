@@ -14,9 +14,9 @@
 //   Pin8 PD1(SWIO)/PD4/PD5 : USART1 TX(74880bps)。ESP8266のRXへ。
 //                     J4M6ではこの3つが同じ物理ピンなので、USART1を有効化した時点から
 //                     SWD経由の通常アクセスはできない。そこで起動後SWIO_WINDOW_MSの間はUSART1を
-//                     有効にせず、その間に電源を入れ直せば普通に書き込めるようにしている。
-//                     WCH-LinkEだけから給電しているなら`wlink erase --method power-off`
-//                     (`pio run -e genericCH32V003J4M6 -t recover_swio`)で消去してからでも書ける(BRINGUP_LOG.md 1.8節)。
+//                     有効にせず、その間に電源を入れ直せば普通に書き込めるようにしている。手順は../README.md「書き込み」。
+//                     `recover_swio`(電源を入れ直して消去)は、基板に載せたままだとコンデンサが3.3Vを保って
+//                     効かないことがある(「成功」と出ても消えていない。BRINGUP_LOG.md 5.3節)。
 //
 // TCXOがロックできなければ周波数は測らず、ERR tcxo_lock_failed行だけを送り続ける
 // (HSIフォールバックの精度不明な値をESP8266/MQTTへ流さないため)。
@@ -24,6 +24,7 @@
 #include "ch32v00x.h"
 
 #include "debug.h" // Delay_Init()/Delay_Ms(): TCXOの起動時間を実時間で待つために使う
+#include "EdgeJudge.h"
 #include "FreqLinkFrame.h"
 
 // TCXO_HZはPA1に実際に入ってくるクロックの周波数。指定箇所はplatformio.iniのHSE_VALUEだけにしてある
@@ -63,10 +64,18 @@
 // 有効なエッジの間隔がこれを超えたら、パルスが欠けた(短い信号断・ACをつないだ瞬間など)とみなし、
 // 区間を張り直す(segを1増やす)。欠けたまま数え続けると、周期数だけ少なく時間はそのままになり、
 // 周波数が低く出る(1秒ゲート方式のとき、パルス2つ欠けで60Hz→57.97Hzを実測)。
-// 60Hzで1つ欠けると33.3ms、50Hzで1つ欠けると40msになる。一方、ノイズを有効エッジとして受理した
-// 直後の本物のエッジは10ms棄却で落ちるので、50Hzでは間隔が最大で20+10=30ms弱まで延びうる。
-// 30msはその両方の間にある(超えるのは欠けたときだけ)。
+// 60Hzで1つ欠けると33.3ms、50Hzで1つ欠けると40msになる。一方、ノイズを有効エッジとして受理すると
+// 直後の本物のエッジは棄却され、その次の本物までの間隔は 2周期−NOISE_MIN_MS 以下になる
+// (棄却幅13msで50Hz:27ms、60Hz:20.3ms)。30msはその両方の間にある(超えるのは欠けたときだけ)。
+// 棄却幅が10msだったときは50Hzで30ms弱になり、50Hz地域で一度これを超えて区間が切れた(PROTOCOL.md)。
+// 広げると50Hzの1パルス欠け(40ms)に近づくので、30msのままにする。
 #define PULSE_GAP_MAX_MS           30
+
+// 前の有効エッジからこれ未満(ms)で来たエッジはノイズとして棄却する。60Hzの周期16.7msより短く、
+// 50Hzの半周期(10ms)より十分長くする。50Hz地域では本物のエッジの10.1〜11.3ms後に余計なパルスが出て、
+// 10msでは通ってしまい、1Hz近く外れた値や区間切れの原因になった(2026-11〜12、PROTOCOL.md)。
+// 60Hzでも、余計なパルスを捨てる範囲が広がるだけで本物は捨てない(本物を捨てるのは76.9Hz超)。
+#define NOISE_MIN_MS               13
 
 // 起動してからUSART1(=Pin8をSWIOからTXに切り替える)を有効にするまでの待ち時間(ms)。
 // 本番に近い基板では3.3VをESP8266と共有していて大きなコンデンサもあり、WCH-LinkEが電源を切って
@@ -75,7 +84,7 @@
 // フレームの欠けが延びる。
 #define SWIO_WINDOW_MS             2000
 
-// TIM2の実効ティック周波数と、10ms未満(100Hz超相当)のパルスをノイズとして棄却する閾値。
+// TIM2の実効ティック周波数と、NOISE_MIN_MS未満のパルスをノイズとして棄却する閾値(ティック)。
 // クロック源(TCXO or HSIフォールバック)が確定した後、main()冒頭で設定される。
 static uint32_t s_tim2TickHz    = 0;
 static uint32_t s_noiseMinTicks = 0;
@@ -116,6 +125,81 @@ static volatile uint32_t s_repOverrun = 0; // mainが送る前に次の報告で
 
 // 起動後にノイズとして棄却したパルスの累計(S行のrej)。
 static volatile uint32_t s_rejected = 0;
+
+// --- 入力がLowだった幅(S行のlwn/lws/lwmin/lwmax/lwx) ---
+// PC817のLEDが点いている間、出力(PC2)はLowになる。その幅は、出力が切り替わるLED電流
+// (= CTR とプルアップで決まる)で決まるので、CTRが年月で下がると縮む。基板を外さずにフォトカプラの
+// 劣化を見るために送る(BRINGUP_LOG.md 6.7節)。周波数の計算には使わない。
+// 同じ入力(TI2)をCH1でも立ち下がりで捕捉し、有効な立ち上がりのときに「直前の立ち下がり」からの幅を測る。
+// 直前の立ち下がりが無い・区間の張り直し・幅が周期の1/4〜3/4の外なら測らずにs_lwBadを数える。
+static volatile uint32_t s_lastFallTs = 0;
+static volatile uint8_t  s_haveFall   = 0;
+static volatile uint32_t s_lwN   = 0; // 以下4つは前回のS行から。mainがS行を送るたびに0に戻す
+static volatile uint32_t s_lwSum = 0;
+static volatile uint32_t s_lwMin = 0;
+static volatile uint32_t s_lwMax = 0;
+static volatile uint32_t s_lwBad = 0; // 起動後の累計
+
+// --- エッジのずれの判定(S行のej/emax/eth、EdgeJudge.h) ---
+// ISRだけが更新する。s_ejMaxはmainがS行を送るたびに0に戻す
+static EdgeJudge         s_edgeJudge;
+static volatile uint32_t s_ejCount = 0; // 起動後にずれと判定した周期の累計
+static volatile uint32_t s_ejMax   = 0; // 前回のS行から、基準の中央値との差の最大(ティック)
+static volatile uint32_t s_ejTh    = 0; // 今のしきい値(ティック、0=学習中)
+
+// ISRから呼ぶ: 1周期を判定し、S行用の集計も更新する
+static EdgeJudgeResult EdgeJudgePeriodCounted(uint32_t period, uint32_t *dev)
+{
+    EdgeJudgeResult r = edgeJudgePeriod(&s_edgeJudge, period, dev);
+    if (*dev > s_ejMax)
+    {
+        s_ejMax = *dev;
+    }
+    if (r == EJ_JUMP)
+    {
+        s_ejCount++;
+    }
+    s_ejTh = edgeJudgeThreshold(&s_edgeJudge);
+    return r;
+}
+
+// ずれと判定した周期で、Lowの幅も縮んでいたか(S行のejl/elw)。原因の切り分けのための記録で、判定には使わない。
+// 家電の起動などで振幅が下がると、LEDが点くのは遅く消えるのは早くなるので、Lowの幅は必ず縮む。
+// 系統の位相が本当に動いたときは両方のエッジが一緒に動くので、幅は変わらない(BRINGUP_LOG.md 7.7節)。
+// 幅の基準は、ずれでない周期の幅の移動平均(1/64、60Hzで約1秒)。
+#define LW_DIP_PER_MILLE 20 // 平均よりこれ(‰)以上縮んでいたら「振幅が落ちた」と数える
+static uint32_t          s_lwAvgQ6   = 0; // Lowの幅の移動平均(1/64ティック単位、0=まだ無い)
+static volatile uint32_t s_ejlCount  = 0; // 起動後に、ずれと判定し、幅も縮んでいた周期の累計
+static volatile uint32_t s_elwMax    = 0; // 前回のS行から、ずれと判定した周期の |幅-平均| の最大(ティック)
+
+static void EdgeJudgeLowWidth(EdgeJudgeResult r, uint32_t timestamp, uint32_t period)
+{
+    uint32_t lw = timestamp - s_lastFallTs;
+    if (!s_haveFall || lw * 4u < period || lw * 4u > period * 3u)
+    {
+        return; // 幅を測れない周期(lwxと同じ条件)
+    }
+    if (r != EJ_JUMP)
+    {
+        // ずれでない周期(学習中も含む)で平均を追う
+        s_lwAvgQ6 = (s_lwAvgQ6 == 0) ? (lw << 6) : (s_lwAvgQ6 + lw - (s_lwAvgQ6 >> 6));
+        return;
+    }
+    if (s_lwAvgQ6 == 0)
+    {
+        return;
+    }
+    uint32_t avg = s_lwAvgQ6 >> 6;
+    uint32_t d   = lw >= avg ? lw - avg : avg - lw;
+    if (d > s_elwMax)
+    {
+        s_elwMax = d;
+    }
+    if (lw * 1000u < avg * (1000u - LW_DIP_PER_MILLE))
+    {
+        s_ejlCount++;
+    }
+}
 
 // 最後にS行を送った時点のs_overflowCount(送信間隔の判定用、フル精度)。
 static uint32_t s_lastStatusOverflow = 0;
@@ -172,7 +256,7 @@ static uint8_t ClockInit_TCXO(void)
 static void ComputeTimingConstants(void)
 {
     s_tim2TickHz    = SystemCoreClock / (TIM2_PSC + 1);
-    s_noiseMinTicks = s_tim2TickHz / 100;
+    s_noiseMinTicks = (uint32_t)(((uint64_t)s_tim2TickHz * NOISE_MIN_MS) / 1000ULL);
 
     // 1回のTIM2オーバーフロー(Update割り込み)が示す時間は65536/s_tim2TickHz秒。
     // ms単位のタイムアウト/報告間隔をオーバーフロー回数に変換する。
@@ -201,6 +285,16 @@ static void GpioAfioInit(void)
     GPIO_Init(GPIOC, &gpioInit);
     GPIO_PinRemapConfig(GPIO_PartialRemap1_TIM2, ENABLE); // TIM2 CH2 -> PC2
     RestoreSwdConfig();
+
+#ifdef REJECT_TRIG
+    // デバッグ用(env:rejtrig だけ): 棄却したエッジでPC4(J4M6のPin7)をHighにし、次に受理したエッジでLowに戻す。
+    // オシロの単発トリガにして、棄却されたパルスの波形をPC2側で見るためのもの。本番ビルドには入らない。
+    gpioInit.GPIO_Pin   = GPIO_Pin_4;
+    gpioInit.GPIO_Mode  = GPIO_Mode_Out_PP;
+    gpioInit.GPIO_Speed = GPIO_Speed_50MHz;
+    GPIO_Init(GPIOC, &gpioInit);
+    GPIOC->BCR = GPIO_Pin_4;
+#endif
 }
 
 // USART1(TX=PD5、デフォルト位置なのでAFIOリマップ不要)を初期化する。J4M6ではPD5がSWIOと
@@ -271,7 +365,15 @@ static void Tim2CaptureInit(void)
     icInit.TIM_ICFilter    = 0xF;
     TIM_ICInit(TIM2, &icInit);
 
-    TIM_ITConfig(TIM2, TIM_IT_Update | TIM_IT_CC2, ENABLE);
+    // 同じ入力(TI2)をCH1でも立ち下がりで捕捉する(Lowの幅を測るため、s_lwNの説明参照)。
+    // IndirectTI = CC1S=10(IC1をTI2に割り当てる)。デジタルフィルタはTI2側(IC2F)で、CH2と同じ信号を見る。
+    // IC1Fはこの割り当てでは使われないはずだが、念のため同じ0xFにしておく。
+    icInit.TIM_Channel     = TIM_Channel_1;
+    icInit.TIM_ICPolarity  = TIM_ICPolarity_Falling;
+    icInit.TIM_ICSelection = TIM_ICSelection_IndirectTI;
+    TIM_ICInit(TIM2, &icInit);
+
+    TIM_ITConfig(TIM2, TIM_IT_Update | TIM_IT_CC1 | TIM_IT_CC2, ENABLE);
     TIM_Cmd(TIM2, ENABLE);
 
     NVIC_InitTypeDef nvicInit = {0};
@@ -293,6 +395,20 @@ void TIM2_IRQHandler(void)
     {
         TIM2->INTFR = (uint16_t)~TIM_FLAG_Update; // 該当ビットのみ書き込みクリア
         s_overflowCount++;
+    }
+
+    if (intfr & TIM_FLAG_CC1)
+    {
+        // 立ち下がり: 時刻を覚えるだけ。オーバーフローの補正はCC2と同じ(下のコメント参照)
+        TIM2->INTFR = (uint16_t)~TIM_FLAG_CC1;
+        uint16_t cap = (uint16_t)TIM2->CH1CVR;
+        uint32_t oc  = s_overflowCount;
+        if ((intfr & TIM_FLAG_Update) && cap >= 0x8000)
+        {
+            oc--;
+        }
+        s_lastFallTs = (oc << 16) | cap;
+        s_haveFall   = 1;
     }
 
     if (intfr & TIM_FLAG_CC2)
@@ -323,14 +439,45 @@ void TIM2_IRQHandler(void)
                 // 正当なデータだった場合のみ基準点を更新する(firm/AVRのpreCapと同じ)。
                 // 棄却したイベントで基準点を進めると、直後の本物のエッジまでの距離が本来の周期より
                 // 短く見え、正しい周期まで連鎖的に棄却される(または疑似エッジ基準で誤って受理される)。
+#ifdef REJECT_TRIG
+                GPIOC->BCR = GPIO_Pin_4;
+#endif
                 uint32_t prevOc = s_lastCaptureOverflowCount;
                 s_prevTimestamp = timestamp;
                 s_lastCaptureOverflowCount = oc; // 切り捨てないフル精度の値を保持
 
                 // diffは下位32bitの差なので長い断では折り返すが、その場合はフル精度の判定で張り直される
-                if (!s_segRunning || (oc - prevOc) > s_resyncOverflows || diff > s_pulseGapMaxTicks)
+                uint8_t gap = (oc - prevOc) > s_resyncOverflows || diff > s_pulseGapMaxTicks;
+
+                // エッジのずれの判定(EdgeJudge.h)。diffが1周期として正しいとき(断・欠けでない)だけ判定する
+                EdgeJudgeResult ejr = EJ_NOT_READY;
+                if (gap)
                 {
-                    // 初回、信号断、またはパルスが欠けた: このエッジから新しい区間を始める
+                    edgeJudgeRestart(&s_edgeJudge);
+                }
+                else
+                {
+                    uint32_t dev;
+                    ejr = EdgeJudgePeriodCounted(diff, &dev);
+                    EdgeJudgeLowWidth(ejr, timestamp, diff);
+                }
+
+#ifdef EDGE_CUT
+                // ずれた(またはまだ判定できない)エッジは使わず、区間を止める。次に判定を通ったエッジから
+                // 新しい区間を始める。ずれたエッジを区切りにした秒も、またいだ秒も、ホストは区間の切れ目として出さない
+                uint8_t useEdge = (ejr == EJ_NORMAL);
+#else
+                // 観測だけ(既定): 判定結果は数えるだけで、区間・報告の扱いは判定を入れる前と同じ
+                uint8_t useEdge = 1;
+                (void)ejr;
+#endif
+                if (!useEdge)
+                {
+                    s_segRunning = 0;
+                }
+                else if (!s_segRunning || gap)
+                {
+                    // 初回、信号断、またはパルスが欠けた(EDGE_CUTなら、ずれの後も): このエッジから新しい区間を始める
                     s_seg++;
                     s_segN         = 0;
                     s_repCountdown = 0;
@@ -339,27 +486,55 @@ void TIM2_IRQHandler(void)
                 else
                 {
                     s_segN++;
-                }
 
-                if (s_repCountdown == 0)
-                {
-                    // 区間の開始エッジと、そこからREPORT_EVERY周期ごとのエッジで報告する
-                    if (s_repReady)
+                    // Lowの幅 = このエッジ - 直前の立ち下がり。diff(1周期)の1/4〜3/4に入るものだけ数える
+                    // (60Hzでふだん約44%)。掛け算だけで判定し、割り算はしない
+                    uint32_t lw = timestamp - s_lastFallTs;
+                    if (s_haveFall && lw * 4u >= diff && lw * 4u <= diff * 3u)
                     {
-                        s_repOverrun++; // mainがまだ送っていない(通常は起きない。値は累計なのでホストは困らない)
+                        if (s_lwN == 0 || lw < s_lwMin)
+                        {
+                            s_lwMin = lw;
+                        }
+                        if (lw > s_lwMax)
+                        {
+                            s_lwMax = lw;
+                        }
+                        s_lwSum += lw;
+                        s_lwN++;
                     }
-                    s_repSeg       = s_seg;
-                    s_repN         = s_segN;
-                    s_repTs        = timestamp;
-                    s_repReady     = 1;
-                    s_repCountdown = REPORT_EVERY;
+                    else
+                    {
+                        s_lwBad++;
+                    }
                 }
-                s_repCountdown--;
+                s_haveFall = 0; // 同じ立ち下がりを次の周期で使い回さない
+
+                if (useEdge)
+                {
+                    if (s_repCountdown == 0)
+                    {
+                        // 区間の開始エッジと、そこからREPORT_EVERY周期ごとのエッジで報告する
+                        if (s_repReady)
+                        {
+                            s_repOverrun++; // mainがまだ送っていない(通常は起きない。値は累計なのでホストは困らない)
+                        }
+                        s_repSeg       = s_seg;
+                        s_repN         = s_segN;
+                        s_repTs        = timestamp;
+                        s_repReady     = 1;
+                        s_repCountdown = REPORT_EVERY;
+                    }
+                    s_repCountdown--;
+                }
             }
             else
             {
                 // prevTimestampは更新しない(上のコメント参照)。
                 s_rejected++;
+#ifdef REJECT_TRIG
+                GPIOC->BSHR = GPIO_Pin_4;
+#endif
             }
         }
         else
@@ -395,7 +570,8 @@ static void SendReport(uint32_t seg, uint32_t n, uint32_t ts)
 
 static void SendStatus(const FreqLinkStatus *st)
 {
-    char buf[128];
+    // 全キーが最大値(10桁)でも収まる大きさ(285バイト)。リンカのスタック確保が256バイトしかないのでstaticに置く
+    static char buf[288];
     HwUartSendBuf(buf, freqLinkBuildStatus(st, buf, sizeof(buf)));
 }
 
@@ -526,6 +702,28 @@ int main(void)
     CaptureResetCause(); // 他の初期化より前に読む
     uint8_t tcxoLocked = ClockInit_TCXO();
     Delay_Ms(SWIO_WINDOW_MS); // この間はPin8がSWIOのままなので書き込める(SWIO_WINDOW_MSの説明参照)
+
+#ifdef INPUT_MIRROR
+    // デバッグ用(env:inmirror だけ): PC2(Pin6)の入力値をPC4(Pin7)にひたすら写す。計測・UARTは動かさない。
+    // オシロでPC2の電圧とPC4を同時に見て、PC4が切り替わった瞬間のPC2の電圧から入力のしきい値と
+    // ヒステリシスを測るためのもの(TIM2のデジタルフィルタより前、ピンの入力回路そのものの判定が見える)。
+    // UARTを初期化しないのでPin8はSWIOのまま残り、recover_swio無しで書き戻せる。
+    // Pin6とPin7は隣り合っているので、PC4は一番遅い出力速度にして飛び込みを減らす。
+    GpioAfioInit();
+    {
+        GPIO_InitTypeDef gpioInit = {0};
+        gpioInit.GPIO_Pin   = GPIO_Pin_4;
+        gpioInit.GPIO_Mode  = GPIO_Mode_Out_PP;
+        gpioInit.GPIO_Speed = GPIO_Speed_2MHz;
+        GPIO_Init(GPIOC, &gpioInit);
+    }
+    __disable_irq();
+    while (1)
+    {
+        GPIOC->BSHR = (GPIOC->INDR & GPIO_Pin_2) ? GPIO_Pin_4 : ((uint32_t)GPIO_Pin_4 << 16);
+    }
+#endif
+
     HwUartInit(UART_BAUD); // PD5(=Pin8、SWIOと同じピン)をUSART1 TXとして初期化。以降SWDは使えなくなる
 
     if (!tcxoLocked)
@@ -541,6 +739,7 @@ int main(void)
     }
 
     ComputeTimingConstants(); // SystemCoreClockが確定した直後に呼ぶ
+    edgeJudgeInit(&s_edgeJudge);
     GpioAfioInit();           // GPIOCのクロック有効化・PC2(TIM2 CH2入力)設定はここで完了
     Tim2CaptureInit();
     SendBootAnnounce();
@@ -573,6 +772,19 @@ int main(void)
 
         if (overflowSnapshot - s_lastStatusOverflow >= s_statusIntervalOverflows)
         {
+            // Lowの幅の集計は、読んだら0に戻す(次のS行までの分を新しく数える)
+            NVIC_DisableIRQ(TIM2_IRQn);
+            uint32_t lwN = s_lwN, lwSum = s_lwSum, lwMin = s_lwMin, lwMax = s_lwMax, lwBad = s_lwBad;
+            uint32_t ejCount = s_ejCount, ejMax = s_ejMax, ejTh = s_ejTh;
+            uint32_t ejlCount = s_ejlCount, elwMax = s_elwMax;
+            s_ejMax = 0;
+            s_elwMax = 0;
+            s_lwN = 0;
+            s_lwSum = 0;
+            s_lwMin = 0;
+            s_lwMax = 0;
+            NVIC_EnableIRQ(TIM2_IRQn);
+
             // uint32_tの符号なし減算なので、overflowSnapshotがラップしても差は正しい
             uint32_t sinceCapture = overflowSnapshot - lastCaptureSnapshot;
 
@@ -581,6 +793,16 @@ int main(void)
             st.pvd   = s_pvdLowCount; // 32bitアライン済みの読み出しは1命令なので割り込み禁止は不要
             st.rovr  = overrun;
             st.nosig = sinceCapture >= s_noSignalTimeoutOverflows;
+            st.lwn   = lwN;
+            st.lws   = lwSum;
+            st.lwmin = lwMin;
+            st.lwmax = lwMax;
+            st.lwx   = lwBad;
+            st.ej    = ejCount;
+            st.emax  = ejMax;
+            st.eth   = ejTh;
+            st.ejl   = ejlCount;
+            st.elw   = elwMax;
             // 判定に使った実測値(意味はPROTOCOL.mdのERR no_zerocross_signal)。CH32V003の内部状態は
             // UART以外に知る手段が無く、本番で無信号になったときに「本当に信号が来ていない」のか
             // 「判定側の不具合」なのかを見分けるために付ける。nosig=1のときだけ送られる

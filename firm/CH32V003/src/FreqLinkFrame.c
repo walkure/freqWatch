@@ -93,6 +93,25 @@ size_t freqLinkBuildStatus(const FreqLinkStatus *st, char *buf, size_t bufLen)
     putKey(&w, "pvd", st->pvd);
     putKey(&w, "rovr", st->rovr);
     putKey(&w, "nosig", st->nosig ? 1u : 0u);
+    if (st->lwn > 0)
+    {
+        putKey(&w, "lwn", st->lwn);
+        putKey(&w, "lws", st->lws);
+        putKey(&w, "lwmin", st->lwmin);
+        putKey(&w, "lwmax", st->lwmax);
+    }
+    if (st->lwx > 0)
+    {
+        putKey(&w, "lwx", st->lwx);
+    }
+    if (st->eth > 0)
+    {
+        putKey(&w, "ej", st->ej);
+        putKey(&w, "emax", st->emax);
+        putKey(&w, "eth", st->eth);
+        putKey(&w, "ejl", st->ejl);
+        putKey(&w, "elw", st->elw);
+    }
     if (st->nosig)
     {
         putKey(&w, "sc", st->sc);
