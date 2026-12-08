@@ -29,6 +29,31 @@ func Test_placeFromTopic(t *testing.T) {
 	}
 }
 
+func Test_isAuxiliaryTopic(t *testing.T) {
+	tests := []struct {
+		name   string
+		prefix string
+		topic  string
+		want   bool
+	}{
+		{"status", "power/freq/", "power/freq/placea/status", true},
+		{"error", "power/freq/", "power/freq/placea/error", true},
+		{"frequency topic", "power/freq/", "power/freq/placea", false},
+		{"unknown subtopic", "power/freq/", "power/freq/placea/other", false},
+		{"no place", "power/freq/", "power/freq//status", false},
+		{"place named status", "power/freq/", "power/freq/status", false},
+		{"too deep", "power/freq/", "power/freq/a/b/status", false},
+		{"different prefix", "power/freq/", "other/placea/status", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isAuxiliaryTopic(tt.prefix, tt.topic); got != tt.want {
+				t.Errorf("isAuxiliaryTopic(%q) = %v, want %v", tt.topic, got, tt.want)
+			}
+		})
+	}
+}
+
 func Test_parsePayload(t *testing.T) {
 	tests := []struct {
 		name     string

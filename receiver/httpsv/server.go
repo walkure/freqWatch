@@ -45,9 +45,15 @@ func NewServer(cfg Config) (*Server, error) {
 	dumper := NewDumperHandler(cfg.DumpBin)
 	openmetrics := NewOpenMetricsHandler(cfg.MetricBin)
 
+	liveGate := newEpochGate()
+
 	callback := func(place string, datum *databin.FreqDatum) {
 		dumper.Update(place, datum)
-		notifier.Notify(place, datum)
+		// Only the live stream is gated (see epochGate); /metrics is long-term
+		// storage and must receive every datum, duplicates included.
+		if liveGate.accept(place, datum.Epoch) {
+			notifier.Notify(place, datum)
+		}
 		openmetrics.Update(place, datum)
 
 		//log.Printf("place:%s freq:%f ts:%+v\n", place, datum.Freq, datum.Epoch)

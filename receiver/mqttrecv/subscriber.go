@@ -112,6 +112,10 @@ func (s *Subscriber) onConnect(c mqtt.Client) {
 }
 
 func (s *Subscriber) onMessage(_ mqtt.Client, msg mqtt.Message) {
+	if isAuxiliaryTopic(s.cfg.TopicPrefix, msg.Topic()) {
+		return // not a frequency reading; not consumed (yet)
+	}
+
 	place, ok := placeFromTopic(s.cfg.TopicPrefix, msg.Topic())
 	if !ok {
 		log.Printf("MQTT: cannot extract place from topic %q\n", msg.Topic())
@@ -138,6 +142,28 @@ func (s *Subscriber) Disconnect() {
 // placeFromTopic extracts the place name from a topic of the form
 // prefix+"<place>". It rejects topics with no place segment or with
 // nested levels beyond the place (e.g. "power/freq" or "power/freq/a/b").
+// auxiliaryTopicSuffixes are the per-place subtopics the ESP8266 firmware
+// publishes next to the frequency topic (see "MQTT contract" in
+// ../firm/ESP8266/CLAUDE.md): "/status" (retained, every 60 s) and "/error"
+// (CH32V003 error/boot events, ~1 Hz while an error persists). They arrive
+// because we subscribe to <prefix>#, and without this check every one of
+// them would be logged as an unparseable topic.
+var auxiliaryTopicSuffixes = []string{"/status", "/error"}
+
+// isAuxiliaryTopic reports whether topic is exactly <prefix><place><suffix>
+// for one of auxiliaryTopicSuffixes and a non-empty, un-nested place.
+func isAuxiliaryTopic(prefix, topic string) bool {
+	for _, suffix := range auxiliaryTopicSuffixes {
+		if !strings.HasSuffix(topic, suffix) {
+			continue
+		}
+		if _, ok := placeFromTopic(prefix, strings.TrimSuffix(topic, suffix)); ok {
+			return true
+		}
+	}
+	return false
+}
+
 func placeFromTopic(prefix, topic string) (string, bool) {
 	if !strings.HasPrefix(topic, prefix) {
 		return "", false
