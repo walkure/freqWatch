@@ -53,7 +53,7 @@ func TestE2E_Websocket_DisconnectDuringNotify_NoPanic(t *testing.T) {
 	defer survivor.Close()
 
 	// Connect and abruptly close several clients without reading, to
-	// trigger wsTransmitter's cleanup concurrently with Notify()'s sends.
+	// trigger the per-connection writeLoop's cleanup concurrently with Notify()'s sends.
 	for i := 0; i < 5; i++ {
 		doomed := dialWS(t, base, "/ws")
 		doomed.Close()

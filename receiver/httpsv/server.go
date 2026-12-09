@@ -39,6 +39,7 @@ type Server struct {
 	httpServer *http.Server
 	listener   net.Listener
 	sub        *mqttrecv.Subscriber
+	notifier   *notificatorHandler
 }
 
 // NewServer builds the handlers, starts the MQTT subscriber, and binds
@@ -83,6 +84,7 @@ func NewServer(cfg Config) (*Server, error) {
 		httpServer: &http.Server{Handler: mux},
 		listener:   ln,
 		sub:        sub,
+		notifier:   notifier,
 	}, nil
 }
 
@@ -97,10 +99,12 @@ func (s *Server) Serve() error {
 	return s.httpServer.Serve(s.listener)
 }
 
-// Close disconnects the MQTT subscriber and gracefully shuts down the HTTP
-// server.
+// Close disconnects the MQTT subscriber, closes every /ws connection (which
+// http.Server.Shutdown does not track, since they are hijacked), and
+// gracefully shuts down the HTTP server.
 func (s *Server) Close(ctx context.Context) error {
 	s.sub.Disconnect()
+	s.notifier.Close()
 	return s.httpServer.Shutdown(ctx)
 }
 
