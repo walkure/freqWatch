@@ -207,6 +207,15 @@ class ReportStatusTest(unittest.TestCase):
         self.assertEqual(st.take_edge_judge(), (263, 16))
         self.assertEqual(st.take_edge_judge(), (0, 16))
 
+    def test_edge_hi_count(self):
+        st = LinkStats()
+        st.ehi_ticks = 20
+        for emax in [8, 19, 20, 263, 12]:
+            st.account(decode_line(_with_chk(f"S rej=0 pvd=0 nosig=0 ej=1 emax={emax} eth=16 ")))
+        st.account(decode_line(_with_chk("S rej=0 pvd=0 nosig=0 ")))  # 学習中は数えない
+        self.assertEqual(st.take_edge_hi(), 2)
+        self.assertEqual(st.take_edge_hi(), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -44,6 +44,7 @@ ERROR_ACTIVE_SEC = 3.0        # 最後のフレームからこれ以上空いた
 INFLIGHT_MAX = 10             # PUBACK待ちにしておく最大件数
 INFLIGHT_TIMEOUT_SEC = 15.0   # 先頭のPUBACKがこれ以上来なければ送り直す
 PRESYNC_MAX_FRAMES = 3600     # NTP同期前に溜めておくフレームの上限
+EHI_US = 13.3                 # statusのehi: S行のemaxがこれ以上だった秒を数える(BRINGUP_LOG.md 7.15節)
 
 
 # ---------------------------------------------------------------- 設定
@@ -449,6 +450,9 @@ class Sender:
                 tick_hz = r.windower.tick_hz
                 status["lwx"] = st.lw_excluded_total
                 ej_max, ej_th = st.take_edge_judge()
+                ehi = st.take_edge_hi()
+                if tick_hz > 0:
+                    st.ehi_ticks = round(EHI_US * tick_hz / 1e6)
                 ej_total = st.edge_jump_total
                 ejl_total, elw_max = st.edge_jump_lw_total, st.take_edge_low_width()
             status["lwn"] = lw_n
@@ -464,6 +468,7 @@ class Sender:
                 status["eth"] = round(ej_th * 1e6 / tick_hz, 1)
                 status["ejl"] = ejl_total
                 status["elw"] = round(elw_max * 1e6 / tick_hz, 1)
+                status["ehi"] = ehi
             if self.uplink.publish_json("status", status, retain=True):
                 self.next_status_mono = time.monotonic() + self.cfg.status_interval
             elif lw_n > 0:

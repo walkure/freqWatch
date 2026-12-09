@@ -322,11 +322,21 @@ class LinkStats:
     edge_jump_lw_total: int = 0  # ejl(ずれのうちLowの幅も縮んでいたもの)の増分の積算
     _ejl_last: Optional[int] = field(default=None, repr=False)
     _elw_max: int = field(default=0, repr=False)
+    # emaxがehi_ticks以上だったS行(=秒)の数。take_edge_hi()で取り出すまで数える。1秒のemaxが大きいほど
+    # その秒の周波数の誤差が大きい(BRINGUP_LOG.md 7.15節)。statusのemaxは1分の最大で張り付くので、別に数える
+    ehi_ticks: int = 20  # 13.3µs(1.5MHzのティック)。送信側がtick_hzに合わせて設定し直す
+    _ehi: int = field(default=0, repr=False)
 
     def take_edge_judge(self) -> Tuple[int, int]:
         """前回呼んでからの最大の差と、直近のしきい値(ティック、0=まだ届いていない)を返す。最大は0に戻す"""
         r = (self._ej_max, self._ej_th)
         self._ej_max = 0
+        return r
+
+    def take_edge_hi(self) -> int:
+        """前回呼んでからの、emaxがehi_ticks以上だったS行の数を返して0に戻す"""
+        r = self._ehi
+        self._ehi = 0
         return r
 
     def take_edge_low_width(self) -> int:
@@ -387,6 +397,8 @@ class LinkStats:
                     self.edge_jump_total += ej - self._ej_last if ej >= self._ej_last else ej
                 self._ej_last = ej
                 self._ej_max = max(self._ej_max, emax)
+                if emax >= self.ehi_ticks:
+                    self._ehi += 1
                 self._ej_th = eth
             if p.ejl is not None:
                 ejl, elw = p.ejl
