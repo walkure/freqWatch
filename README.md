@@ -98,3 +98,32 @@ WantedBy=multi-user.target
 
 このとき、平均は`METRIC_BUFFER`に保存されているデータで取るので、スクレイピング間隔などに合わせて適宜調整すると良いでしょう。
 
+
+### MQTTブローカーの操作
+
+ブローカー(mosquitto)が動いているホストで、`mosquitto-clients`の`mosquitto_sub`/`mosquitto_pub`を使います。以下の`<device>`はファームのトピック末尾(`PLACES_FILE`の`device`)です。
+
+いま何が届いているかを見る(`-W`は待つ秒数。retainedがあれば購読直後に届く):
+
+```sh
+mosquitto_sub -h localhost -t 'power/freq/#' -v -W 10
+```
+
+retainedを消す(retain付きで空のpayloadをpublishする):
+
+```sh
+mosquitto_pub -h localhost -t 'power/freq/<device>' -r -n
+```
+
+- トピックは1つずつ正確に指定します。`#`などのワイルドカードでは消せません。`/status`のretainedも残っていれば同じように消します(`/error`はretainなし)
+- 購読中のクライアントにも空メッセージが1回届きます。receiverはJSONとして読めないのでログに1行出して捨てます
+- 消したあとも、機器がそのトピックにまたpublishすればretainedは戻ります
+- 消せたかは上の`mosquitto_sub`をそのトピックだけで実行し、何も届かずにタイムアウトすれば確認できます
+
+receiverは固定の`MQTT_CLIENT_ID`・clean session無しで購読するので、止めている間もブローカーにセッションが残り、QoS1のメッセージがたまり続けます。試験用に別のclientIdで繋いだ場合は、終わったら同じclientIdでclean sessionで繋ぎ直してセッションを消しておきます(`mosquitto_sub`は既定でclean session):
+
+```sh
+mosquitto_sub -h localhost -i <試験で使ったclientId> -t 'none' -W 1
+```
+
+本番の`MQTT_CLIENT_ID`ではこれをしないこと(切り替え・再起動の間にたまった分を受け取れなくなる)。
