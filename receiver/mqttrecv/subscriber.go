@@ -75,6 +75,15 @@ func (s *Subscriber) Start() error {
 		SetAutoReconnect(true).
 		SetConnectRetry(true).
 		SetConnectRetryInterval(connectRetryInterval).
+		// With CleanSession=false the broker sends the session's queued
+		// QoS1 messages right after CONNACK, possibly before onConnect has
+		// subscribed (which is what registers the per-subscription
+		// handler). paho drops a message with no handler and never
+		// PUBACKs it, so the whole backlog after an outage could be lost,
+		// and on mosquitto the unacked messages filling
+		// max_inflight_messages stall delivery until the next reconnect.
+		// A default handler catches those. Do not remove it.
+		SetDefaultPublishHandler(s.onMessage).
 		SetOnConnectHandler(s.onConnect).
 		SetConnectionLostHandler(func(_ mqtt.Client, err error) {
 			log.Printf("MQTT: connection lost: %v\n", err)
@@ -95,11 +104,20 @@ func (s *Subscriber) Start() error {
 	return nil
 }
 
+// testHookBeforeSubscribe, if set (tests only), runs in onConnect before the
+// subscribe, to widen the window in which the broker delivers the queued
+// messages of a persistent session ahead of Subscribe.
+var testHookBeforeSubscribe func()
+
 // onConnect is invoked by the client on its own goroutine for every
 // (re)connect, so it is safe to block here while retrying the subscribe.
 func (s *Subscriber) onConnect(c mqtt.Client) {
 	topic := s.cfg.TopicPrefix + "#"
 	log.Printf("MQTT: connected as %s, subscribing %s\n", s.cfg.ClientID, topic)
+
+	if testHookBeforeSubscribe != nil {
+		testHookBeforeSubscribe()
+	}
 
 	for {
 		token := c.Subscribe(topic, 1, s.onMessage)
