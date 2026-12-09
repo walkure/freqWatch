@@ -36,6 +36,20 @@ func startBroker(t *testing.T) string {
 	}
 	go server.Serve()
 	t.Cleanup(func() { server.Close() })
+
+	// Serve opens the listener asynchronously: wait until it accepts.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		conn, err := net.DialTimeout("tcp", addr, 200*time.Millisecond)
+		if err == nil {
+			conn.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("broker never started listening on %s: %v", addr, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	return "tcp://" + addr
 }
 

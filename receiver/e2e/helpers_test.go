@@ -98,7 +98,29 @@ func startTestBroker(t *testing.T) string {
 		}
 	})
 
+	waitListening(t, addr)
 	return "tcp://" + addr
+}
+
+// waitListening waits until addr accepts TCP connections. The broker's
+// Serve() opens its listeners asynchronously, so without this a client can
+// dial before the port is open; on Windows that fails only after ~1 s, and
+// paho does not retry the initial connect of a test publisher.
+func waitListening(t *testing.T, addr string) {
+	t.Helper()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		conn, err := net.DialTimeout("tcp", addr, 200*time.Millisecond)
+		if err == nil {
+			conn.Close()
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("broker never started listening on %s: %v", addr, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 // startTestServer starts the receiver (httpsv.Server) wired to brokerURL on
