@@ -26,20 +26,9 @@ receiverディレクトリに移動して ``` go build ```
 
 https通信する場合はnginxのようなリバプロを表に置きます(Let's Encrypt使うとか考えるとそのほうが楽)。
 
-ESP32でTLS通信はちょっと大変なので、データ送信だけhttpで受ける場合の設定例。
+周波数情報の受信はMQTT subscribe経由になった(上記参照)ので、以前あったセンサーからのHTTP受信用ポート80ブロック(`/frecv`へのプロキシ)は不要です。ブラウザ向けの`/dump`・`/ws`のみを公開し、`/metrics`は(Prometheus等ローカルからのスクレイピング専用として)公開プロキシからは弾く設定例。
 
 ```nginx
-# http
-server{
-        listen 80;
-        listen [::]:80;
-
-        location /reciverPath/ {
-                proxy_pass http://127.0.0.1:8080/frecv?$args;
-        }
-}
-
-# https
 server{
         listen 443;
         listen [::]:443;
@@ -48,9 +37,6 @@ server{
         }
 
         location /freqWatch/d/ {
-                if ( $uri = '/freqWatch/d/frecv' ){
-                        return 404;
-                }
                 if ( $uri = '/freqWatch/d/metrics' ){
                         return 404;
                 }
@@ -71,18 +57,20 @@ server{
 ```systemd
 [Unit]
 Description=freq receiver
-After=network-online.target nginx.service
+After=network-online.target wg-quick@wg0.service nginx.service
 
 [Service]
 User=nobody
 ExecStart=/usr/local/bin/freq_recv
-Environment=SHARE_KEY=fds998fsdfscjdje
+Environment=MQTT_BROKER=tcp://10.xx.xx.xx:1883
 Restart=always
 RestartSec=30s
 
 [Install]
 WantedBy=multi-user.target
 ```
+
+`MQTT_BROKER`が指すブローカーはWireGuardトンネル越しにしか到達できない前提なので、`After=`にWireGuardのユニット(環境に合わせてユニット名は読み替え)を入れてトンネル確立後に起動するようにしています。
 
 ### Prometheus a.k.a OpenMetrics
 
