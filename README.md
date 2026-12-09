@@ -18,7 +18,10 @@ receiverディレクトリに移動して ``` go build ```
 - MQTT_BROKER: 周波数情報を受け取るMQTTブローカーの接続先 (例:`tcp://10.x.x.x:1883`。WireGuardトンネル越しにしか到達できない前提) (必須)
 - MQTT_CLIENT_ID: MQTT接続時のclientId (default=`freq-go-receiver`)
 - MQTT_USERNAME / MQTT_PASSWORD: MQTT接続の認証情報(ブローカーが要求する場合のみ)
-- MQTT_TOPIC_PREFIX: 購読するトピックのプレフィックス (default=`power/freq/`。`<prefix>#`を購読し、`<prefix>`以降をplace名として扱う)
+- MQTT_TOPIC_PREFIX: 購読するトピックのプレフィックス (default=`power/freq/`。`<prefix>#`を購読し、`<prefix>`以降を機器IDとして扱う)
+- PLACES_FILE: 機器ID→placeの対応表(TOML)のパス (必須)。書式は`receiver/places.example.toml`を参照
+
+place名(`/dump?place=`・`/metrics`のplaceラベル・`/ws`の`p`)はファームが送るトピック末尾をそのまま使わず、`PLACES_FILE`の表で機器IDから引きます。表に無い機器のデータは捨てます。周波数は表に書いた公称値(50/60Hz)の±5Hzを外れると捨てます。place名は`receiver/html/index.html`の`place_id`と揃えてください。
 
 周波数情報の受信はMQTT subscribeのみに対応しています(旧HTTP+MD5署名方式の`/frecv`エンドポイントは廃止)。送信側(ファーム)がまだHTTP方式のままの場合は先にMQTT publishへ移行してください。トピック/ペイロードの契約はESP8266ファーム(`firm/ESP8266/src/MqttUplink.cpp`)・CH32V003のPython送信(`firm/CH32V003/host/freq_mqtt_sender.py`)と共通で、トピック`power/freq/<place>`にJSON `{"t":<epoch秒>,"f":<周波数>}`をQoS1・retain=trueでpublishする形式です。
 
@@ -63,6 +66,7 @@ After=network-online.target wg-quick@wg0.service nginx.service
 User=nobody
 ExecStart=/usr/local/bin/freq_recv
 Environment=MQTT_BROKER=tcp://10.xx.xx.xx:1883
+Environment=PLACES_FILE=/etc/freq_recv/places.toml
 Restart=always
 RestartSec=30s
 

@@ -30,6 +30,19 @@ import (
 
 const topicPrefix = "power/freq/"
 
+// testPlaces is the receiver's device -> place table in every e2e test. Most
+// entries map a device to a place of the same name so tests can publish and
+// read back with one name; "dev-renamed" checks that the table, not the
+// topic, decides the place name.
+var testPlaces = mqttrecv.Places{
+	"tokyo":       {ID: "tokyo", Nominal: 50},
+	"osaka":       {ID: "osaka", Nominal: 60},
+	"stress":      {ID: "stress", Nominal: 50},
+	"negfreq":     {ID: "negfreq", Nominal: 50},
+	"negjson":     {ID: "negjson", Nominal: 60},
+	"dev-renamed": {ID: "renamed", Nominal: 60},
+}
+
 // safeID turns a (sub)test name into something usable as an MQTT client ID
 // / listener ID (subtest names contain "/", which both libraries dislike).
 func safeID(t *testing.T) string {
@@ -102,6 +115,7 @@ func startTestServer(t *testing.T, brokerURL string) string {
 			Broker:      brokerURL,
 			ClientID:    "recv-" + safeID(t),
 			TopicPrefix: topicPrefix,
+			Places:      testPlaces,
 		},
 	}
 
@@ -150,16 +164,16 @@ func newTestPublisher(t *testing.T, brokerURL string) paho.Client {
 	return c
 }
 
-// publishDatum publishes datum to power/freq/<place> at QoS 1, matching the
+// publishDatum publishes datum to power/freq/<device> at QoS 1, matching the
 // freq_recv MQTT contract.
-func publishDatum(t *testing.T, c paho.Client, place string, datum databin.FreqDatum) {
+func publishDatum(t *testing.T, c paho.Client, device string, datum databin.FreqDatum) {
 	t.Helper()
 
 	b, err := json.Marshal(datum)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	publishRaw(t, c, topicPrefix+place, b)
+	publishRaw(t, c, topicPrefix+device, b)
 }
 
 // publishRaw publishes an arbitrary payload to topic at QoS 1 with retain,

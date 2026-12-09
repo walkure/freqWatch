@@ -1,29 +1,35 @@
 package mqttrecv
 
-import "testing"
+import (
+	"reflect"
+	"testing"
 
-func Test_placeFromTopic(t *testing.T) {
+	mqtt "github.com/eclipse/paho.mqtt.golang"
+	"github.com/walkure/freqWatch/databin"
+)
+
+func Test_deviceFromTopic(t *testing.T) {
 	tests := []struct {
-		name      string
-		prefix    string
-		topic     string
-		wantPlace string
-		wantOk    bool
+		name       string
+		prefix     string
+		topic      string
+		wantDevice string
+		wantOk     bool
 	}{
 		{"simple place", "power/freq/", "power/freq/kyoto", "kyoto", true},
 		{"different prefix", "power/freq/", "other/kyoto", "", false},
-		{"no place segment", "power/freq/", "power/freq", "", false},
-		{"no place segment trailing slash", "power/freq/", "power/freq/", "", false},
-		{"nested place", "power/freq/", "power/freq/kyoto/extra", "", false},
+		{"no device segment", "power/freq/", "power/freq", "", false},
+		{"no device segment trailing slash", "power/freq/", "power/freq/", "", false},
+		{"nested device", "power/freq/", "power/freq/kyoto/extra", "", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			place, ok := placeFromTopic(tt.prefix, tt.topic)
+			device, ok := deviceFromTopic(tt.prefix, tt.topic)
 			if ok != tt.wantOk {
-				t.Errorf("placeFromTopic() ok = %v, want %v", ok, tt.wantOk)
+				t.Errorf("deviceFromTopic() ok = %v, want %v", ok, tt.wantOk)
 			}
-			if place != tt.wantPlace {
-				t.Errorf("placeFromTopic() place = %v, want %v", place, tt.wantPlace)
+			if device != tt.wantDevice {
+				t.Errorf("deviceFromTopic() device = %v, want %v", device, tt.wantDevice)
 			}
 		})
 	}
@@ -40,8 +46,8 @@ func Test_isAuxiliaryTopic(t *testing.T) {
 		{"error", "power/freq/", "power/freq/placea/error", true},
 		{"frequency topic", "power/freq/", "power/freq/placea", false},
 		{"unknown subtopic", "power/freq/", "power/freq/placea/other", false},
-		{"no place", "power/freq/", "power/freq//status", false},
-		{"place named status", "power/freq/", "power/freq/status", false},
+		{"no device", "power/freq/", "power/freq//status", false},
+		{"device named status", "power/freq/", "power/freq/status", false},
 		{"too deep", "power/freq/", "power/freq/a/b/status", false},
 		{"different prefix", "power/freq/", "other/placea/status", false},
 	}
@@ -58,20 +64,26 @@ func Test_parsePayload(t *testing.T) {
 	tests := []struct {
 		name     string
 		payload  string
+		nominal  float64
 		wantErr  bool
 		wantFreq float64
 		wantTs   int64
 	}{
-		{"valid", `{"t":1723200000,"f":50.124}`, false, 50.124, 1723200000},
-		{"invalid json", `not json`, true, 0, 0},
-		{"freq too low", `{"t":1723200000,"f":44.124}`, true, 0, 0},
-		{"freq too high", `{"t":1723200000,"f":65.124}`, true, 0, 0},
-		{"zero epoch", `{"t":0,"f":50.124}`, true, 0, 0},
-		{"negative epoch", `{"t":-1,"f":50.124}`, true, 0, 0},
+		{"valid 50Hz", `{"t":1723200000,"f":50.124}`, 50, false, 50.124, 1723200000},
+		{"valid 60Hz", `{"t":1723200000,"f":59.987}`, 60, false, 59.987, 1723200000},
+		{"edge low 50Hz", `{"t":1723200000,"f":45}`, 50, false, 45, 1723200000},
+		{"edge high 60Hz", `{"t":1723200000,"f":65}`, 60, false, 65, 1723200000},
+		{"invalid json", `not json`, 50, true, 0, 0},
+		{"freq too low 50Hz", `{"t":1723200000,"f":44.124}`, 50, true, 0, 0},
+		{"freq too high 60Hz", `{"t":1723200000,"f":65.124}`, 60, true, 0, 0},
+		{"60Hz reading at 50Hz place", `{"t":1723200000,"f":60.001}`, 50, true, 0, 0},
+		{"50Hz reading at 60Hz place", `{"t":1723200000,"f":50.001}`, 60, true, 0, 0},
+		{"zero epoch", `{"t":0,"f":50.124}`, 50, true, 0, 0},
+		{"negative epoch", `{"t":-1,"f":50.124}`, 50, true, 0, 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			datum, err := parsePayload([]byte(tt.payload))
+			datum, err := parsePayload([]byte(tt.payload), tt.nominal)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("parsePayload() error = %v, wantErr %v", err, tt.wantErr)
 			}
@@ -85,5 +97,52 @@ func Test_parsePayload(t *testing.T) {
 				t.Errorf("parsePayload() epoch = %v, want %v", datum.Epoch, tt.wantTs)
 			}
 		})
+	}
+}
+
+// fakeMessage is the minimum of mqtt.Message that onMessage reads.
+type fakeMessage struct {
+	mqtt.Message
+	topic   string
+	payload []byte
+}
+
+func (m fakeMessage) Topic() string   { return m.topic }
+func (m fakeMessage) Payload() []byte { return m.payload }
+
+func Test_onMessage_placeTable(t *testing.T) {
+	type got struct {
+		place string
+		datum databin.FreqDatum
+	}
+	var received []got
+	s := NewSubscriber(Config{
+		TopicPrefix: "power/freq/",
+		Places: Places{
+			"esp-a":  {ID: "kyoto", Nominal: 60},
+			"pc817b": {ID: "tokyo", Nominal: 50},
+		},
+	}, func(place string, datum *databin.FreqDatum) {
+		received = append(received, got{place, *datum})
+	})
+
+	for _, m := range []struct{ topic, payload string }{
+		{"power/freq/esp-a", `{"t":100,"f":60.01}`},   // -> kyoto
+		{"power/freq/pc817b", `{"t":101,"f":49.99}`},  // -> tokyo
+		{"power/freq/kyoto", `{"t":102,"f":60.02}`},   // place ID, not a device: dropped
+		{"power/freq/unknown", `{"t":103,"f":60.03}`}, // not in table: dropped
+		{"power/freq/esp-a", `{"t":104,"f":50.0}`},    // out of 60Hz range: dropped
+		{"power/freq/esp-a/status", `{"up":1}`},       // auxiliary: dropped
+		{"test/freq/esp-a", `{"t":105,"f":60.05}`},    // other prefix: dropped
+	} {
+		s.onMessage(nil, fakeMessage{topic: m.topic, payload: []byte(m.payload)})
+	}
+
+	want := []got{
+		{"kyoto", databin.FreqDatum{Epoch: 100, Freq: 60.01}},
+		{"tokyo", databin.FreqDatum{Epoch: 101, Freq: 49.99}},
+	}
+	if !reflect.DeepEqual(received, want) {
+		t.Errorf("received %+v, want %+v", received, want)
 	}
 }

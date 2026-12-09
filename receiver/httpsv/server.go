@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 
 	"github.com/walkure/freqWatch/databin"
@@ -166,11 +167,38 @@ func mqttConfigFromEnv() mqttrecv.Config {
 		Username:    os.Getenv("MQTT_USERNAME"),
 		Password:    os.Getenv("MQTT_PASSWORD"),
 		TopicPrefix: topicPrefix,
+		Places:      placesFromEnv(),
 	}
 
 	log.Printf("MQTT: connecting to %s as %s, topic prefix %s\n", cfg.Broker, cfg.ClientID, cfg.TopicPrefix)
 
 	return cfg
+}
+
+// placesFromEnv loads the device -> place table from the TOML file named by
+// PLACES_FILE. The table is mandatory: without it no reading would be accepted.
+func placesFromEnv() mqttrecv.Places {
+	path := os.Getenv("PLACES_FILE")
+	if path == "" {
+		log.Fatal("PLACES_FILE is mandatory envrions.")
+	}
+
+	places, err := mqttrecv.LoadPlacesFile(path)
+	if err != nil {
+		log.Fatalf("failed to load PLACES_FILE: %v\n", err)
+	}
+
+	devices := make([]string, 0, len(places))
+	for device := range places {
+		devices = append(devices, device)
+	}
+	sort.Strings(devices)
+	for _, device := range devices {
+		p := places[device]
+		log.Printf("place: device %q -> %q (%vHz)\n", device, p.ID, p.Nominal)
+	}
+
+	return places
 }
 
 func initDumper(defaultSize int, keyName string) *databin.DataBin {

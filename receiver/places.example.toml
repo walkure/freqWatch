@@ -1,0 +1,19 @@
+# freqWatchの「機器ID → place」対応表。パスを環境変数 PLACES_FILE で渡す。
+#
+# device:  MQTT_TOPIC_PREFIX の後ろのtopic末尾(=ファームに設定した機器ID)
+#          ESP8266は firm/ESP8266/src/config.cpp の place[]、CH32V003のPython送信は config.toml の place
+# id:      このreceiverが出すplace名。/dump?place=・/metricsのplaceラベル・/wsのpに使う
+#          html/index.html の place_id と合わせる。変えると/metricsの保存済み系列が途切れる
+# nominal: 公称周波数。50か60。±5Hzを外れた値は捨てる
+#
+# 表に無い機器のデータは捨てる(機器ごとに1回だけログに出す)
+
+[[place]]
+device  = "kyoto"
+id      = "kyoto"
+nominal = 60
+
+[[place]]
+device  = "tokyo"
+id      = "tokyo"
+nominal = 50

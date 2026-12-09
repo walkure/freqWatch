@@ -17,11 +17,11 @@ func TestE2E_Metrics_AllMode(t *testing.T) {
 	pub := newTestPublisher(t, broker)
 
 	datum := databin.FreqDatum{Epoch: time.Now().Unix(), Freq: 50.123}
-	publishDatum(t, pub, "kyoto", datum)
+	publishDatum(t, pub, "tokyo", datum)
 
 	// Matches the exact format openmetrics.go's sendAllMetrics writes:
 	// fmt.Fprintf(w, "power_freq{place=\"%s\"} %f %d\n", place, freq, epoch*1000)
-	want := fmt.Sprintf("power_freq{place=\"kyoto\"} %f %d", datum.Freq, datum.Epoch*1000)
+	want := fmt.Sprintf("power_freq{place=\"tokyo\"} %f %d", datum.Freq, datum.Epoch*1000)
 
 	var body string
 	ok := waitFor(t, 5*time.Second, func() bool {

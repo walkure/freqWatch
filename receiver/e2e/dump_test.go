@@ -13,8 +13,8 @@ func TestE2E_Dump_PublishAndPoll(t *testing.T) {
 	pub := newTestPublisher(t, broker)
 
 	want := databin.FreqDatum{Epoch: time.Now().Unix(), Freq: 50.123}
-	publishDatum(t, pub, "kyoto", want)
+	publishDatum(t, pub, "tokyo", want)
 
-	got := pollDump(t, base, "kyoto")
+	got := pollDump(t, base, "tokyo")
 	assertOnlyDatum(t, got, want)
 }

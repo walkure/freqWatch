@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync"
 	"time"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
@@ -14,9 +15,6 @@ import (
 type ReceiveCallback func(place string, datum *databin.FreqDatum)
 
 const (
-	ceilFreq  = 60 + 5
-	floorFreq = 50 - 5
-
 	// connectRetryInterval matches the 5 s reconnect interval of the
 	// (now removed) AVR-side Python publisher, so recovery behaviour is
 	// consistent across the freq_recv MQTT clients.
@@ -35,22 +33,31 @@ type Config struct {
 	ClientID string
 	Username string
 	Password string
-	// TopicPrefix is prepended to a place name to build the publish topic,
+	// TopicPrefix is prepended to a device ID to build the publish topic,
 	// e.g. "power/freq/" for topic "power/freq/kyoto". The subscriber
 	// subscribes to TopicPrefix+"#".
 	TopicPrefix string
+	// Places maps each device ID to the place its readings are recorded
+	// as. Readings from devices not listed here are dropped.
+	Places Places
 }
 
 type Subscriber struct {
 	cfg      Config
 	callback ReceiveCallback
 	client   mqtt.Client
+
+	// unknownMu guards unknownSeen, the devices already logged as not in
+	// cfg.Places, so an unlisted sensor publishing every second logs once.
+	unknownMu   sync.Mutex
+	unknownSeen map[string]bool
 }
 
 func NewSubscriber(cfg Config, callback ReceiveCallback) *Subscriber {
 	return &Subscriber{
-		cfg:      cfg,
-		callback: callback,
+		cfg:         cfg,
+		callback:    callback,
+		unknownSeen: make(map[string]bool),
 	}
 }
 
@@ -116,21 +123,37 @@ func (s *Subscriber) onMessage(_ mqtt.Client, msg mqtt.Message) {
 		return // not a frequency reading; not consumed (yet)
 	}
 
-	place, ok := placeFromTopic(s.cfg.TopicPrefix, msg.Topic())
+	device, ok := deviceFromTopic(s.cfg.TopicPrefix, msg.Topic())
 	if !ok {
-		log.Printf("MQTT: cannot extract place from topic %q\n", msg.Topic())
+		log.Printf("MQTT: cannot extract device from topic %q\n", msg.Topic())
 		return
 	}
 
-	datum, err := parsePayload(msg.Payload())
+	place, ok := s.cfg.Places[device]
+	if !ok {
+		s.logUnknownDevice(device, msg.Topic())
+		return
+	}
+
+	datum, err := parsePayload(msg.Payload(), place.Nominal)
 	if err != nil {
 		log.Printf("MQTT: invalid payload on topic %q: %v\n", msg.Topic(), err)
 		return
 	}
 
 	if s.callback != nil {
-		s.callback(place, datum)
+		s.callback(place.ID, datum)
 	}
+}
+
+func (s *Subscriber) logUnknownDevice(device, topic string) {
+	s.unknownMu.Lock()
+	defer s.unknownMu.Unlock()
+	if s.unknownSeen[device] {
+		return
+	}
+	s.unknownSeen[device] = true
+	log.Printf("MQTT: device %q (topic %q) is not in the place table; dropping its readings\n", device, topic)
 }
 
 func (s *Subscriber) Disconnect() {
@@ -139,9 +162,6 @@ func (s *Subscriber) Disconnect() {
 	}
 }
 
-// placeFromTopic extracts the place name from a topic of the form
-// prefix+"<place>". It rejects topics with no place segment or with
-// nested levels beyond the place (e.g. "power/freq" or "power/freq/a/b").
 // auxiliaryTopicSuffixes are the per-place subtopics the ESP8266 firmware
 // publishes next to the frequency topic (see "MQTT contract" in
 // ../firm/ESP8266/CLAUDE.md): "/status" (retained, every 60 s) and "/error"
@@ -150,38 +170,43 @@ func (s *Subscriber) Disconnect() {
 // them would be logged as an unparseable topic.
 var auxiliaryTopicSuffixes = []string{"/status", "/error"}
 
-// isAuxiliaryTopic reports whether topic is exactly <prefix><place><suffix>
-// for one of auxiliaryTopicSuffixes and a non-empty, un-nested place.
+// isAuxiliaryTopic reports whether topic is exactly <prefix><device><suffix>
+// for one of auxiliaryTopicSuffixes and a non-empty, un-nested device.
 func isAuxiliaryTopic(prefix, topic string) bool {
 	for _, suffix := range auxiliaryTopicSuffixes {
 		if !strings.HasSuffix(topic, suffix) {
 			continue
 		}
-		if _, ok := placeFromTopic(prefix, strings.TrimSuffix(topic, suffix)); ok {
+		if _, ok := deviceFromTopic(prefix, strings.TrimSuffix(topic, suffix)); ok {
 			return true
 		}
 	}
 	return false
 }
 
-func placeFromTopic(prefix, topic string) (string, bool) {
+// deviceFromTopic extracts the device ID from a topic of the form
+// prefix+"<device>". It rejects topics with no device segment or with
+// nested levels beyond the device (e.g. "power/freq" or "power/freq/a/b").
+func deviceFromTopic(prefix, topic string) (string, bool) {
 	if !strings.HasPrefix(topic, prefix) {
 		return "", false
 	}
-	place := strings.TrimPrefix(topic, prefix)
-	if place == "" || strings.Contains(place, "/") {
+	device := strings.TrimPrefix(topic, prefix)
+	if device == "" || strings.Contains(device, "/") {
 		return "", false
 	}
-	return place, true
+	return device, true
 }
 
-func parsePayload(payload []byte) (*databin.FreqDatum, error) {
+// parsePayload decodes {"t":epoch,"f":freq} and rejects a frequency more than
+// freqTolerance away from nominal, or a non-positive epoch.
+func parsePayload(payload []byte, nominal float64) (*databin.FreqDatum, error) {
 	var datum databin.FreqDatum
 	if err := json.Unmarshal(payload, &datum); err != nil {
 		return nil, err
 	}
 
-	if datum.Freq < floorFreq || datum.Freq > ceilFreq {
+	if datum.Freq < nominal-freqTolerance || datum.Freq > nominal+freqTolerance {
 		return nil, fmt.Errorf("freq out of range: %f", datum.Freq)
 	}
 	if datum.Epoch <= 0 {
