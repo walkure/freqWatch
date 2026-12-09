@@ -8,8 +8,11 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"sort"
 	"strconv"
+	"syscall"
+	"time"
 
 	"github.com/walkure/freqWatch/databin"
 	"github.com/walkure/freqWatch/mqttrecv"
@@ -101,9 +104,14 @@ func (s *Server) Close(ctx context.Context) error {
 	return s.httpServer.Shutdown(ctx)
 }
 
+// shutdownTimeout bounds the graceful shutdown on SIGINT/SIGTERM. It stays
+// well under systemd's default TimeoutStopSec (90 s).
+const shutdownTimeout = 5 * time.Second
+
 // StartHttpServer reads configuration from environment variables and runs
-// the server, blocking forever. It exits the process (log.Fatal/Fatalf) on
-// misconfiguration or an unexpected server error.
+// the server until SIGINT/SIGTERM, then shuts it down gracefully (MQTT
+// DISCONNECT, finish in-flight HTTP requests). It exits the process
+// (log.Fatal/Fatalf) on misconfiguration or an unexpected server error.
 func StartHttpServer() {
 	cfg := configFromEnv()
 
@@ -112,9 +120,28 @@ func StartHttpServer() {
 		log.Fatalf("failed to start server: %v\n", err)
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve() }()
 	log.Printf("Start listening at %s\n", srv.Addr())
-	if err := srv.Serve(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+
+	select {
+	case err := <-serveErr:
 		log.Fatalf("http server error: %v\n", err)
+	case <-ctx.Done():
+		stop() // a second signal kills the process immediately
+	}
+
+	log.Println("shutting down")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	if err := srv.Close(shutdownCtx); err != nil {
+		log.Printf("shutdown: %v\n", err)
+	}
+	if err := <-serveErr; err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Printf("http server error: %v\n", err)
 	}
 }
 
