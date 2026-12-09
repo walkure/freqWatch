@@ -25,7 +25,7 @@ host = "BROKER_ADDRESS"
 port = 1883
 username = ""
 password = ""
-# 省略時は "freq-rpi-" + place。ほかの機器(ESP8266は freq-esp8266-、AVRは freq-avr-)と重ならないこと
+# 省略時は "freq-rpi-" + place。ほかの機器(ESP8266は freq-esp8266-)と重ならないこと
 # client_id = "freq-rpi-PLACE_NAME"
 # 試験時は "test/freq/" などにすると、本番のreceiver(power/freq/# を購読)に拾われない
 topic_prefix = "power/freq/"

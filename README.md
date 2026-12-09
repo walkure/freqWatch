@@ -20,7 +20,7 @@ receiverディレクトリに移動して ``` go build ```
 - MQTT_USERNAME / MQTT_PASSWORD: MQTT接続の認証情報(ブローカーが要求する場合のみ)
 - MQTT_TOPIC_PREFIX: 購読するトピックのプレフィックス (default=`power/freq/`。`<prefix>#`を購読し、`<prefix>`以降をplace名として扱う)
 
-周波数情報の受信はMQTT subscribeのみに対応しています(旧HTTP+MD5署名方式の`/frecv`エンドポイントは廃止)。送信側(ファーム)がまだHTTP方式のままの場合は先にMQTT publishへ移行してください。トピック/ペイロードの契約はESP8266ファーム(`firm/ESP8266/src/MqttUplink.cpp`)・AVR側(`firm/AVR/utils/freq_sender.py`)と共通で、トピック`power/freq/<place>`にJSON `{"t":<epoch秒>,"f":<周波数>}`をQoS1・retain=trueでpublishする形式です。
+周波数情報の受信はMQTT subscribeのみに対応しています(旧HTTP+MD5署名方式の`/frecv`エンドポイントは廃止)。送信側(ファーム)がまだHTTP方式のままの場合は先にMQTT publishへ移行してください。トピック/ペイロードの契約はESP8266ファーム(`firm/ESP8266/src/MqttUplink.cpp`)・CH32V003のPython送信(`firm/CH32V003/host/freq_mqtt_sender.py`)と共通で、トピック`power/freq/<place>`にJSON `{"t":<epoch秒>,"f":<周波数>}`をQoS1・retain=trueでpublishする形式です。
 
 ### nginx
 

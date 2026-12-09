@@ -278,7 +278,7 @@ static void GpioAfioInit(void)
 
     // PC2: ゼロクロスパルス入力(TIM2 CH2, 部分リマップ1でPC2に来る)。
     // 信号源はオープンコレクタのフォトトランジスタ+外付けプルアップ抵抗なので、内部プルアップは
-    // 使わない(二重にプルアップするとRC時定数が変わる。firm/AVRも同じ)。
+    // 使わない(二重にプルアップするとRC時定数が変わる。旧firm/AVRも同じ)。
     GPIO_InitTypeDef gpioInit = {0};
     gpioInit.GPIO_Pin  = GPIO_Pin_2;
     gpioInit.GPIO_Mode = GPIO_Mode_IN_FLOATING;
@@ -353,7 +353,7 @@ static void Tim2CaptureInit(void)
     timeBaseInit.TIM_ClockDivision = TIM_CKD_DIV1;
     TIM_TimeBaseInit(TIM2, &timeBaseInit);
 
-    // 立ち上がりエッジでキャプチャする(firm/AVRのICES1=1と同じ)。立ち下がりの方がオシロでは速く見えるが、
+    // 立ち上がりエッジでキャプチャする(旧firm/AVRのICES1=1と同じ)。立ち下がりの方がオシロでは速く見えるが、
     // 遷移直後のリンギングで棄却率が約2倍(RISING 4.8%/FALLING 9.2%)になった(SETUP.md 6節)。
     TIM_ICInitTypeDef icInit = {0};
     icInit.TIM_Channel     = TIM_Channel_2;
@@ -436,7 +436,7 @@ void TIM2_IRQHandler(void)
 
             if (diff >= s_noiseMinTicks)
             {
-                // 正当なデータだった場合のみ基準点を更新する(firm/AVRのpreCapと同じ)。
+                // 正当なデータだった場合のみ基準点を更新する(旧firm/AVRのpreCapと同じ)。
                 // 棄却したイベントで基準点を進めると、直後の本物のエッジまでの距離が本来の周期より
                 // 短く見え、正しい周期まで連鎖的に棄却される(または疑似エッジ基準で誤って受理される)。
 #ifdef REJECT_TRIG

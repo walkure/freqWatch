@@ -17,9 +17,9 @@ const (
 	ceilFreq  = 60 + 5
 	floorFreq = 50 - 5
 
-	// connectRetryInterval mirrors the AVR-side Python publisher's
-	// mqttReconnectInterval so recovery behaviour is consistent across
-	// the freq_recv MQTT clients.
+	// connectRetryInterval matches the 5 s reconnect interval of the
+	// (now removed) AVR-side Python publisher, so recovery behaviour is
+	// consistent across the freq_recv MQTT clients.
 	connectRetryInterval = 5 * time.Second
 
 	subscribeRetryInterval = 5 * time.Second
