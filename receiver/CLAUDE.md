@@ -38,7 +38,7 @@ There is no separate lint/format tooling configured beyond `gofmt`/`go vet`. `-r
 - `PORT` (default `8080`), `LISTEN` (default `""`, i.e. all interfaces)
 - `METRICS_PATH` (default `/metrics`) — OpenMetrics exporter endpoint
 - `DUMP_BUFFER` (default `600` = 60s × 10min) — ring buffer size backing `/dump`
-- `METRIC_BUFFER` (default `30`) — ring buffer size backing `/metrics`
+- `METRIC_BUFFER` (default `600` = 60s × 10min) — ring buffer size backing `/metrics`, per place. With `flush` it must hold everything arriving between two scrapes, including the ESP8266's post-outage backlog (up to 300) and whatever piles up while the scraper is down — overflow is overwritten and never reaches long-term storage. It was `30` until 2026-12, which lost most of any backlog burst. (Production scrapes with VictoriaMetrics every 15 s, `mode=all` + `flush`, `honor_timestamps: true`; `mode=average` is not used there.)
 
 See `../README.md` for nginx reverse-proxy and systemd unit examples, and for the OpenMetrics scrape-param details (`flush`, `mode=average`) described below.
 

@@ -121,8 +121,13 @@ func StartHttpServer() {
 func configFromEnv() Config {
 	// 60(seconds) * 10(minutes)
 	dumpBin := initDumper(60*10, "DUMP_BUFFER")
-	// 30(seconds)
-	metricBin := initDumper(30, "METRIC_BUFFER")
+	// 60(seconds) * 10(minutes) per place. With flush, everything that
+	// arrives between two scrapes has to fit, including the backlog of up to
+	// 300 samples the ESP8266 publishes right after an outage and whatever
+	// piles up while the scraper itself is down; anything beyond the buffer
+	// is overwritten before it is ever served, i.e. lost from long-term
+	// storage.
+	metricBin := initDumper(60*10, "METRIC_BUFFER")
 
 	metricsPath := os.Getenv("METRICS_PATH")
 	if metricsPath == "" {

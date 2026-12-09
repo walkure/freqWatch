@@ -14,7 +14,7 @@ receiverディレクトリに移動して ``` go build ```
 - LISTEN: HTTPを受けるホストアドレス (default=`""` INADDR_ANY相当)
 - METRICS_PATH: OpenMetrics Exporterのパス (default=`/metrics`)
 - DUMP_BUFFER: 初回表示時に送るデータポイント数(default=60*10)
-- METRIC_BUFFER: OpenMetrics Exporterで処理するデータポイント数(default=30)
+- METRIC_BUFFER: OpenMetrics Exporterで処理するデータポイント数(placeごと。default=60*10)。`flush`を使うときは、スクレイプ間隔の間に届く数より十分大きくしてください。障害明けにはESP8266が溜めていた最大300件を一度に送ってくるほか、スクレイプする側が止まっている間の分も溜まります。溢れた分は古いものから上書きされ、保存されずに消えます
 - MQTT_BROKER: 周波数情報を受け取るMQTTブローカーの接続先 (例:`tcp://10.x.x.x:1883`。WireGuardトンネル越しにしか到達できない前提) (必須)
 - MQTT_CLIENT_ID: MQTT接続時のclientId (default=`freq-go-receiver`)
 - MQTT_USERNAME / MQTT_PASSWORD: MQTT接続の認証情報(ブローカーが要求する場合のみ)
@@ -96,7 +96,7 @@ WantedBy=multi-user.target
       mode: ['average']
 ```
 
-このとき、平均は`METRIC_BUFFER`に保存されているデータで取るので、スクレイピング間隔などに合わせて適宜調整すると良いでしょう。
+このとき、平均は`METRIC_BUFFER`に保存されているデータ(既定では直近600件=10分ぶん)で取ります。もっと短い区間の平均にしたいときは`METRIC_BUFFER`を小さくしますが、その値は`flush`を使うスクレイプと共通なので、両方を使うときは注意してください。
 
 
 ### MQTTブローカーの操作
