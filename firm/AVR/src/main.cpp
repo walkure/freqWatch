@@ -1,10 +1,12 @@
-﻿// FUSEは外部クリスタル8MHz、システムクロックを分周なしに設定(E:FF, H:DF, L:EF)
+﻿// FUSEは外部クロック10MHz(TCXO)、システムクロックを分周なしに設定(E:FF, H:DF, L:E0)
 
 #include <avr/io.h>
 #include <avr/interrupt.h>
+#include <avr/wdt.h>
 
 // --- キャリブレーション用定数 ---
-constexpr uint32_t clk_base = F_CPU / 8 + 32; // タイマーのクロック周波数（8分周後の値）+誤差補正
+// TCXO(±1.5ppm)化に伴い個体補正値は一旦リセット。必要なら50Hz基準で再校正すること
+constexpr uint32_t clk_base = F_CPU / 8; // タイマーのクロック周波数（8分周後の値）
 constexpr uint16_t TARGET_SAMPLES =50;
 
 // --- 共有変数 ---
@@ -50,9 +52,9 @@ ISR(TIMER1_CAPT_vect) {
 	// 例：preCap=65533でタイマーが一周してcap=5の場合、diff = 5 - 65533 = 8（正しい）
 	auto diff = cap - preCap;
 	
-	// ノイズ除去フィルタ：パルス間隔が10ms（10000カウント）未満は無視
-	// 1MHz/8=125kHzカウントで10000÷1000000=10ms → 100Hz未満の信号や起動時の不安定な値を除外
-	if (diff < 10000) return;
+	// ノイズ除去フィルタ：パルス間隔が10ms（12500カウント）未満は無視
+	// 10MHz/8=1.25MHzカウントで12500÷1250000=10ms → 100Hz未満の信号や起動時の不安定な値を除外
+	if (diff < 12500) return;
 
 	preCap = cap; // 正当なデータだった場合のみ更新
 
@@ -74,7 +76,12 @@ constexpr uint16_t UART_Baud(uint16_t baudrate){
 }
 
 int main(void) {
-	// USART初期化 (9600bps @ 8MHz)
+	// MCUSR: リセット要因（bit0:PORF電源投入 bit1:EXTRF外部/ISP bit2:BORFブラウンアウト bit3:WDRF watchdog）
+	// USART初期化前に退避・クリアする（クリアしないと次回リセット時に古い値が残る）
+	uint8_t resetReason = MCUSR;
+	MCUSR = 0;
+
+	// USART初期化 (9600bps @ 10MHz)
 	// UBRRH/UBRRL: USARTボーレートレジスタ（上位/下位8ビット）
 	// ボーレート設定値 = F_CPU/(16*baudrate) - 1
 	UBRRH = 0;
@@ -86,6 +93,15 @@ int main(void) {
 	// UCSZ1, UCSZ0: データビット長設定（11=8ビット）
 	// 8N1 = 8データビット、パリティなし、1ストップビット
 	UCSRC = (1 << UCSZ1) | (1 << UCSZ0); // 8N1
+
+	// 起動理由を1行送信: "RST <MCUSR値>\r\n"
+	USART_SendChar('R');
+	USART_SendChar('S');
+	USART_SendChar('T');
+	USART_SendChar(' ');
+	USART_num(resetReason);
+	USART_SendChar('\r');
+	USART_SendChar('\n');
 
 	// Timer1初期化
 	// TCCR1A: Timer1制御レジスタA（波形生成モード等）
@@ -100,6 +116,9 @@ int main(void) {
 	TIMSK = (1 << ICIE1);
 
 	sei();
+
+	// Watchdog Timer: ハング時に自動リセットさせる（正常送信のたびにpetする）
+	wdt_enable(WDTO_2S);
 
 	while (1) {
 		if (DataReady) {
@@ -130,6 +149,8 @@ int main(void) {
 
 			lastSum = currentSum;
 			lastNum = currentNum;
+
+			wdt_reset();
 		}
 	}
 }

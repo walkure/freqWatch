@@ -36,22 +36,59 @@ class ACFreqWatcher(asyncio.Protocol):
 
     def data_received(self, data):
         self.__data += data
-        i = self.__data.find(b'\r\n')
-        if i < 0:
-            return
-        chunk = self.__data[:i]
-        self.__data = self.__data[i+2:]
-        self.__freq_received(chunk.decode('us-ascii'))
+        # 1回に複数行届くことがあるので、届いている行を全部処理する
+        while True:
+            i = self.__data.find(b'\n')
+            if i < 0:
+                return
+            chunk = self.__data[:i]
+            self.__data = self.__data[i+1:]
+            self.__freq_received(chunk.decode('us-ascii').rstrip('\r'))
+
+    # MCUSRのビット意味 (firm/AVR/src/main.cpp と共通)
+    __RESET_REASON_BITS = (
+        (1, 'PORF(電源投入)'),
+        (2, 'EXTRF(外部/ISP)'),
+        (4, 'BORF(ブラウンアウト)'),
+        (8, 'WDRF(ウォッチドッグ)'),
+    )
 
     def __freq_received(self,data):
-        freqs = data.split(" ")
-        logging.debug("data received :%s",freqs)
+        fields = data.split(" ")
+
+        if fields[0] == 'RST':
+            self.__reset_received(fields)
+            return
+
+        try:
+            freq = float(fields[0]) / 10000.
+            num = int(fields[1])
+        except (IndexError, ValueError) as e:
+            logging.warning("unparseable line from AVR :%r (%s)", data, e)
+            return
+
+        # ファーム側は50サンプルごとに送信してくる。それ以外はデータ化けの疑いがあるため捨てる。
+        if num != 50:
+            logging.warning("unexpected sample count from AVR :%r", data)
+            return
+
+        logging.debug("freq received :%s",fields)
 
         self.__queue.put_nowait({
                 # 'ts'はpublish時刻ではなく本来の観測時刻(切断中に溜めた分もこの規約を維持)
-                'freq': float(freqs[1]) / 10000.,
+                'freq': freq,
                 'ts': int(time.time()),
             })
+
+    def __reset_received(self, fields):
+        try:
+            reason = int(fields[1])
+        except (IndexError, ValueError):
+            logging.error("AVR reset with unparseable reason :%r", fields)
+            return
+
+        names = [name for bit, name in self.__RESET_REASON_BITS if reason & bit]
+        logging.warning("AVR reset detected: reason=%d (%s)", reason, ','.join(names) if names else 'none')
 
     def get_queue(self):
         return self.__queue
