@@ -15,11 +15,11 @@ func Test_openmetrics_handlerNil(t *testing.T) {
 	res := httptest.NewRecorder()
 	h.ServeHTTP(res, req)
 
-	if res.Code != http.StatusNotFound {
+	if res.Code != http.StatusOK {
 		t.Errorf("unexpected status code:%d\n", res.Code)
 	}
 
-	expected := ""
+	expected := "# HELP power_freq The frequency of power line.\n# TYPE power_freq gauge\n"
 
 	if got := res.Body.String(); got != expected {
 		t.Errorf("want [%s], but [%s]", expected, got)
@@ -149,6 +149,25 @@ power_freq{place="test1"} 55.0120
 `
 	got := res.Body.String()
 	if got != expected {
+		t.Errorf("want [%s] , but [%s]", expected, got)
+	}
+}
+
+func Test_openmetrics_handlerAverageAfterFlush(t *testing.T) {
+	h := NewOpenMetricsHandler(databin.NewDataBin(10))
+	h.Update("test1", &databin.FreqDatum{Freq: 60.0120, Epoch: 2})
+
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/metrics?flush", nil))
+
+	res := httptest.NewRecorder()
+	h.ServeHTTP(res, httptest.NewRequest("GET", "/metrics?mode=average", nil))
+
+	if res.Code != http.StatusOK {
+		t.Errorf("unexpected status code:%d\n", res.Code)
+	}
+	// The place is still known but its buffer is empty: no NaN sample.
+	expected := "# HELP power_freq The frequency of power line.\n# TYPE power_freq gauge\n"
+	if got := res.Body.String(); got != expected {
 		t.Errorf("want [%s] , but [%s]", expected, got)
 	}
 }

@@ -23,12 +23,9 @@ func (h *openmetriucsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 
-	places := h.db.ListRingBuffer()
-	if len(places) == 0 {
-		w.WriteHeader(http.StatusNotFound)
-		return
-	}
-
+	// No data yet (e.g. right after startup, or every sensor down) is still a
+	// healthy exporter: answer 200 with no samples rather than 404, which a
+	// scraper records as the target being down (up=0).
 	mode := getMode(r)
 
 	switch mode {
@@ -57,6 +54,9 @@ func (h *openmetriucsHandler) sendAverageMetrics(w http.ResponseWriter) {
 			count++
 			return false
 		})
+		if count == 0 {
+			continue // emptied by a flush scrape; no average to report
+		}
 		fmt.Fprintf(w, "power_freq{place=\"%s\"} %.4f\n", place, sum/float64(count))
 	}
 
