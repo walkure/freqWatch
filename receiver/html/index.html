@@ -200,6 +200,9 @@ function formatFreqMsg(place,freq){
     return freqMsg;
 }
 
+// Consecutive reconnect attempts without receiving data; see reconnectDelayMs.
+let wsReconnectAttempt = 0;
+
 function beginWebsocket(target){
     const wsUriBase = new URL(target);
     wsUriBase.protocol = wsUriBase.protocol === 'http:' ? 'ws:' : 'wss:';
@@ -212,6 +215,10 @@ function beginWebsocket(target){
 
     
     wsc.onmessage = event => {
+        // Reset the backoff only once data actually flows, not on open:
+        // a server that accepts and then closes right away must not put
+        // us back into fast retries.
+        wsReconnectAttempt = 0;
         const element = JSON.parse(event.data);
         const dataset = getDataset(element.p);
         if(dataset === undefined){
@@ -245,7 +252,12 @@ function beginWebsocket(target){
 
     wsc.onclose = event => {
         window.freqChartData.wsc = undefined;
-        beginWebsocket(target);
+        // Back off instead of reconnecting at once: while the receiver is
+        // down every open page would otherwise retry in a tight loop.
+        const delay = reconnectDelayMs(wsReconnectAttempt);
+        wsReconnectAttempt++;
+        console.log("websocket closed (code:" + event.code + "), reconnecting in " + delay + "ms");
+        setTimeout(() => beginWebsocket(target), delay);
     };
 
     window.freqChartData.wsc = wsc;

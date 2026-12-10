@@ -2,7 +2,10 @@
 // No dependencies beyond Node's built-in test runner (Node 18+).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { upsertDataPoint, isNewestReading } from './chartData.js';
+import {
+    upsertDataPoint, isNewestReading,
+    reconnectDelayMs, RECONNECT_BASE_MS, RECONNECT_MAX_MS,
+} from './chartData.js';
 
 function point(epochSec, freq) {
     return { x: new Date(1000 * epochSec), y: freq };
@@ -102,4 +105,28 @@ test('isNewestReading: tracks each place independently', () => {
     assert.equal(isNewestReading(latest, 'tokyo', 60), true);
     assert.equal(isNewestReading(latest, 'kyoto', 90), false);
     assert.deepEqual(latest, { kyoto: 100, tokyo: 60 });
+});
+
+test('reconnectDelayMs: first retry waits between half and full base', () => {
+    assert.equal(reconnectDelayMs(0, () => 0), RECONNECT_BASE_MS / 2);
+    assert.equal(reconnectDelayMs(0, () => 1), RECONNECT_BASE_MS);
+});
+
+test('reconnectDelayMs: doubles per attempt', () => {
+    const upper = [0, 1, 2, 3, 4].map(a => reconnectDelayMs(a, () => 1));
+    assert.deepEqual(upper, [1000, 2000, 4000, 8000, 16000]);
+});
+
+test('reconnectDelayMs: capped at RECONNECT_MAX_MS, even for huge attempt counts', () => {
+    for (const a of [5, 6, 10, 100, 1e6]) {
+        assert.equal(reconnectDelayMs(a, () => 1), RECONNECT_MAX_MS);
+        assert.equal(reconnectDelayMs(a, () => 0), RECONNECT_MAX_MS / 2);
+    }
+});
+
+test('reconnectDelayMs: default random stays within [half, full]', () => {
+    for (let i = 0; i < 1000; i++) {
+        const d = reconnectDelayMs(3);
+        assert.ok(d >= 4000 && d <= 8000, `delay ${d} out of range`);
+    }
 });

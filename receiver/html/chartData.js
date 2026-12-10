@@ -50,7 +50,23 @@ export function isNewestReading(latestEpochByPlace, place, epochSec) {
     return true;
 }
 
+// reconnectDelayMs returns how long to wait before WebSocket reconnect
+// attempt number `attempt` (0 for the first retry after a disconnect).
+// The wait doubles per attempt from RECONNECT_BASE_MS up to RECONNECT_MAX_MS,
+// and is drawn at random from [half, full] of that, so browsers that all
+// lost the connection at the same moment (e.g. a receiver restart) don't
+// come back in lockstep. `random` is injectable for tests (Math.random-like).
+export const RECONNECT_BASE_MS = 1000;
+export const RECONNECT_MAX_MS = 30000;
+export function reconnectDelayMs(attempt, random = Math.random) {
+    const n = Math.max(0, Math.floor(attempt));
+    // Cap the exponent too, so a huge attempt count can't overflow to Infinity.
+    const ceiling = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * 2 ** Math.min(n, 30));
+    return Math.round(ceiling / 2 + (ceiling / 2) * random());
+}
+
 if (typeof window !== 'undefined') {
     window.upsertDataPoint = upsertDataPoint;
     window.isNewestReading = isNewestReading;
+    window.reconnectDelayMs = reconnectDelayMs;
 }
