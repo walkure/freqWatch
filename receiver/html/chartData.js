@@ -50,6 +50,43 @@ export function isNewestReading(latestEpochByPlace, place, epochSec) {
     return true;
 }
 
+// mergeDumpData merges /dump output (an array of {t: epochSec, f: freq} in
+// any order, possibly with repeated t) into dataset (ascending, unique x,
+// as maintained by upsertDataPoint), in place, and returns how many points
+// were added. A timestamp already in dataset is left as is, so re-reading
+// /dump after a reconnect only fills the gap and never duplicates what the
+// WebSocket already delivered. One sort plus a linear merge, rather than an
+// upsertDataPoint per point, since a dump can be thousands of points that
+// mostly overlap the dataset.
+export function mergeDumpData(dataset, dump) {
+    const incoming = dump
+        .map(d => ({ x: new Date(1000 * d.t), y: d.f }))
+        .sort((a, b) => a.x.getTime() - b.x.getTime());
+
+    const merged = [];
+    let i = 0;
+    let added = 0;
+    const lastX = () => (merged.length ? merged[merged.length - 1].x.getTime() : -Infinity);
+    for (const p of incoming) {
+        const xp = p.x.getTime();
+        while (i < dataset.length && dataset[i].x.getTime() <= xp) {
+            merged.push(dataset[i++]);
+        }
+        if (xp === lastX()) {
+            continue; // already in dataset, or repeated within the dump
+        }
+        merged.push(p);
+        added++;
+    }
+    while (i < dataset.length) {
+        merged.push(dataset[i++]);
+    }
+    if (added > 0) {
+        dataset.splice(0, dataset.length, ...merged);
+    }
+    return added;
+}
+
 // reconnectDelayMs returns how long to wait before WebSocket reconnect
 // attempt number `attempt` (0 for the first retry after a disconnect).
 // The wait doubles per attempt from RECONNECT_BASE_MS up to RECONNECT_MAX_MS,
@@ -69,4 +106,5 @@ if (typeof window !== 'undefined') {
     window.upsertDataPoint = upsertDataPoint;
     window.isNewestReading = isNewestReading;
     window.reconnectDelayMs = reconnectDelayMs;
+    window.mergeDumpData = mergeDumpData;
 }

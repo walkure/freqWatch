@@ -120,19 +120,29 @@ function setupChart(){
     }
 }
 
-function beginChartDrawing(target){
+// loadDump fetches /dump for every place and merges it into the chart.
+// With reset (page load, "re-init chart") each place starts from an empty
+// dataset; without it (WebSocket reconnect) the fetched points are merged
+// into what is already shown, which fills the gap left while disconnected
+// without duplicating what the WebSocket already delivered (mergeDumpData
+// keeps timestamps unique). WebSocket readings arriving while the fetch is
+// in flight are fine either way: they go into the same array and the merge
+// skips their timestamps.
+function loadDump(target, reset){
     const textErrorMsg = document.getElementById('errors-placeholder');
     const freqChart = window.freqChartData.chart;
     const chartConfig = window.freqChartData.config;
 
     const dataLoader = (place) => {
-        const placeIndex = chartConfig.data.datasets.findIndex( it => it. place_id === place);
-        if (placeIndex < 0){
+        const dataset = chartConfig.data.datasets.find(it => it.place_id === place);
+        if (dataset === undefined){
             console.log("cannot find starting place:"+place);
             return;
         }
-        const data = [];
-        chartConfig.data.datasets[placeIndex].data = data;
+        if (reset){
+            dataset.data = [];
+        }
+        const data = dataset.data;
         const dumpUri = target + 'dump?place=' + place;
 
         fetch(dumpUri).then(response => {
@@ -145,27 +155,38 @@ function beginChartDrawing(target){
             if(!Array.isArray(dumpData)){
                 return;
             }
-
-            // dumpData is newest-first (arrival order, not necessarily
-            // chronological); feed it oldest-first through upsertDataPoint
-            // so it ends up sorted and de-duplicated by timestamp.
-            for (let i = dumpData.length - 1; i >= 0; i--) {
-                upsertDataPoint(data, dumpData[i].t, dumpData[i].f);
+            // The dataset may have been replaced by a "re-init chart"
+            // while this fetch was in flight; drop the stale result.
+            if (dataset.data !== data){
+                return;
+            }
+            const added = mergeDumpData(data, dumpData);
+            if (!reset){
+                console.log("filled " + added + " points from dump place:" + place);
             }
 
-            chartConfig.data.datasets[placeIndex].hidden = false;
+            dataset.hidden = false;
             freqChart.update('quiet');
         }).catch(reason => {
-            console.log("Fetch error place_index:"+placeIndex+" place:"+place);
-            chartConfig.data.datasets[placeIndex].data = [];    
-            chartConfig.data.datasets[placeIndex].hidden = true;
-            freqChart.update('quiet');
+            console.log("Fetch error place:"+place+" "+reason);
+            if (dataset.data !== data){
+                return; // superseded by a later "re-init chart"
+            }
+            if (reset){
+                dataset.data = [];
+                dataset.hidden = true;
+                freqChart.update('quiet');
+            }
+            // On a reconnect keep what is shown; the gap just stays.
             textErrorMsg.textContent = reason + " place:"+place;
         })
     };
 
-    // load data
     chartConfig.data.datasets.forEach(it => dataLoader(it.place_id));
+}
+
+function beginChartDrawing(target){
+    loadDump(target, true);
 }
 
 function getDataset(place){
@@ -202,6 +223,9 @@ function formatFreqMsg(place,freq){
 
 // Consecutive reconnect attempts without receiving data; see reconnectDelayMs.
 let wsReconnectAttempt = 0;
+// Set when a WebSocket connection closes (or fails to open); the next
+// successful open re-reads /dump to fill the gap. See onopen.
+let wsNeedsRefill = false;
 
 function beginWebsocket(target){
     const wsUriBase = new URL(target);
@@ -214,6 +238,15 @@ function beginWebsocket(target){
     const textTokyoFreq = document.getElementById('freq-tokyo-placeholder');
 
     
+    // After a disconnect, re-read /dump to fill the gap. (The initial
+    // connection needs none: beginChartDrawing loads /dump at page load.)
+    wsc.onopen = event => {
+        if (wsNeedsRefill){
+            wsNeedsRefill = false;
+            loadDump(target, false);
+        }
+    };
+
     wsc.onmessage = event => {
         // Reset the backoff only once data actually flows, not on open:
         // a server that accepts and then closes right away must not put
@@ -252,6 +285,7 @@ function beginWebsocket(target){
 
     wsc.onclose = event => {
         window.freqChartData.wsc = undefined;
+        wsNeedsRefill = true;
         // Back off instead of reconnecting at once: while the receiver is
         // down every open page would otherwise retry in a tight loop.
         const delay = reconnectDelayMs(wsReconnectAttempt);

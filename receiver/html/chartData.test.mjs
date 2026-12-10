@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-    upsertDataPoint, isNewestReading,
+    upsertDataPoint, isNewestReading, mergeDumpData,
     reconnectDelayMs, RECONNECT_BASE_MS, RECONNECT_MAX_MS,
 } from './chartData.js';
 
@@ -129,4 +129,64 @@ test('reconnectDelayMs: default random stays within [half, full]', () => {
         const d = reconnectDelayMs(3);
         assert.ok(d >= 4000 && d <= 8000, `delay ${d} out of range`);
     }
+});
+
+// /dump returns arrival order, newest first.
+function dumpOf(...pairs) {
+    return pairs.map(([t, f]) => ({ t, f }));
+}
+
+test('mergeDumpData: into empty dataset sorts and de-duplicates', () => {
+    const data = [];
+    const added = mergeDumpData(data, dumpOf([103, 50.3], [101, 50.1], [102, 50.2], [101, 50.1], [100, 50.0]));
+    assert.equal(added, 4);
+    assert.deepEqual(xs(data), [100, 101, 102, 103]);
+    assert.deepEqual(data[1], point(101, 50.1));
+});
+
+test('mergeDumpData: reconnect gap is filled without duplicating WS points', () => {
+    // WS delivered 100-102, disconnect, reconnected and delivered 110-111;
+    // /dump re-read holds 95-111.
+    const data = [];
+    for (const t of [100, 101, 102, 110, 111]) upsertDataPoint(data, t, t / 2);
+    const before = data.slice();
+    const dump = [];
+    for (let t = 111; t >= 95; t--) dump.push({ t, f: t / 2 });
+    const added = mergeDumpData(data, dump);
+    assert.equal(added, 12); // 95-99 and 103-109
+    const want = [];
+    for (let t = 95; t <= 111; t++) want.push(t);
+    assert.deepEqual(xs(data), want);
+    // points already shown are kept as the same objects
+    for (const p of before) assert.ok(data.includes(p));
+});
+
+test('mergeDumpData: existing value wins on equal timestamp', () => {
+    const data = [point(100, 50.0)];
+    assert.equal(mergeDumpData(data, dumpOf([100, 59.9])), 0);
+    assert.deepEqual(data, [point(100, 50.0)]);
+});
+
+test('mergeDumpData: merging the same dump twice adds nothing the second time', () => {
+    const data = [];
+    const dump = dumpOf([102, 1], [100, 1], [101, 1]);
+    assert.equal(mergeDumpData(data, dump), 3);
+    assert.equal(mergeDumpData(data, dump), 0);
+    assert.deepEqual(xs(data), [100, 101, 102]);
+});
+
+test('mergeDumpData: keeps the array identity and later upserts still work', () => {
+    const data = [point(105, 1)];
+    const ref = data;
+    mergeDumpData(data, dumpOf([104, 1], [106, 1]));
+    assert.equal(data, ref);
+    upsertDataPoint(data, 107, 1);
+    upsertDataPoint(data, 106, 2);
+    assert.deepEqual(xs(data), [104, 105, 106, 107]);
+});
+
+test('mergeDumpData: empty dump is a no-op', () => {
+    const data = [point(100, 1)];
+    assert.equal(mergeDumpData(data, []), 0);
+    assert.deepEqual(xs(data), [100]);
 });
