@@ -1,115 +1,92 @@
 package httpsv
 
 import (
-	"fmt"
 	"testing"
 )
 
-func Test_getListener(t *testing.T) {
-	type args struct {
-		defaultListener string
-		defaultPort     uint16
-		envListener     string
-		envPort         string
-	}
+func Test_listenerFromEnv(t *testing.T) {
 	tests := []struct {
-		name string
-		args args
-		want string
+		name    string
+		listen  string
+		port    string
+		want    string
+		wantErr bool
 	}{
-		{
-			"default host(INADDR_ANY)/port none envrions",
-			args{"", 8080, "", ""},
-			":8080",
-		},
-		{
-			"default host(specified)/port none envrions",
-			args{"foo", 8080, "", "0"},
-			"foo:8080",
-		},
-		{
-			"default host(INADDR_ANY)/port non host env.",
-			args{"", 8080, "", "8081"},
-			":8081",
-		},
-		{
-			"default host(INADDR_ANY)/port envrions exists",
-			args{"", 8080, "hoge", "8081"},
-			"hoge:8081",
-		},
-		{
-			"default host(INADDR_ANY)/port envrions overflowerd",
-			args{"", 8080, "hoge", "114514"},
-			"hoge:8080",
-		},
+		{"defaults", "", "", ":8080", false},
+		{"port only", "", "8119", ":8119", false},
+		{"listen and port", "127.0.0.1", "8119", "127.0.0.1:8119", false},
+		{"listen only", "127.0.0.1", "", "127.0.0.1:8080", false},
+		{"port 0", "", "0", "", true},
+		{"port too large", "", "114514", "", true},
+		{"port negative", "", "-1", "", true},
+		{"port typo", "", "81l9", "", true},
+		{"port with space", "", " 8119", "", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if tt.args.envListener != "" {
-				t.Setenv("LISTEN", tt.args.envListener)
+			t.Setenv("LISTEN", tt.listen)
+			t.Setenv("PORT", tt.port)
+			got, err := listenerFromEnv("", 8080)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("listenerFromEnv() = %q, err %v; wantErr %v", got, err, tt.wantErr)
 			}
-			if tt.args.envPort != "" {
-				t.Setenv("PORT", tt.args.envPort)
-			}
-			if got := getListener(tt.args.defaultListener, tt.args.defaultPort); got != tt.want {
-				t.Errorf("getListener() = %v, want %v", got, tt.want)
+			if got != tt.want {
+				t.Errorf("listenerFromEnv() = %q, want %q", got, tt.want)
 			}
 		})
 	}
 }
 
-func Test_initDumper(t *testing.T) {
-	type args struct {
-		defaultSize int
-		envSize     int
-		keyName     string
-		envName     string
-	}
+func Test_bufferSizeFromEnv(t *testing.T) {
 	tests := []struct {
-		name     string
-		args     args
-		wantSize int
+		name    string
+		env     string
+		want    int
+		wantErr bool
 	}{
-		{
-			"default",
-			args{
-				defaultSize: 13,
-				envSize:     0,
-				keyName:     "DUMPER_SIZE",
-				envName:     "",
-			},
-			13,
-		},
-		{
-			"env changed",
-			args{
-				defaultSize: 13,
-				envSize:     213,
-				keyName:     "DUMPER_SIZE",
-				envName:     "DUMPER_SIZE",
-			},
-			213,
-		},
-		{
-			"env not match",
-			args{
-				defaultSize: 13,
-				envSize:     213,
-				keyName:     "HOGE_SIZE",
-				envName:     "DUMPER_SIZE",
-			},
-			13,
-		},
+		{"unset", "", 13, false},
+		{"set", "1200", 1200, false},
+		{"zero", "0", 0, true},
+		{"negative", "-5", 0, true},
+		{"not a number", "1200x", 0, true},
+		{"float", "12.5", 0, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if tt.args.envName != "" {
-				t.Setenv(tt.args.envName, fmt.Sprint(tt.args.envSize))
+			t.Setenv("TEST_BUFFER", tt.env)
+			got, err := bufferSizeFromEnv(13, "TEST_BUFFER")
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("bufferSizeFromEnv() = %d, err %v; wantErr %v", got, err, tt.wantErr)
 			}
-			dumper := initDumper(tt.args.defaultSize, tt.args.keyName)
-			rb := dumper.GetRingBuffer("test")
-			if rb.Length() != tt.wantSize {
-				t.Errorf("initDumper(%d,%s) = %d, want %d", tt.args.defaultSize, tt.args.keyName, rb.Length(), tt.wantSize)
+			if got != tt.want {
+				t.Errorf("bufferSizeFromEnv() = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+func Test_metricsPathFromEnv(t *testing.T) {
+	tests := []struct {
+		name    string
+		env     string
+		want    string
+		wantErr bool
+	}{
+		{"unset", "", "/metrics", false},
+		{"custom", "/om", "/om", false},
+		{"no leading slash", "metrics", "", true},
+		{"collides with /dump", "/dump", "", true},
+		{"collides with /ws", "/ws", "", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("METRICS_PATH", tt.env)
+			got, err := metricsPathFromEnv()
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("metricsPathFromEnv() = %q, err %v; wantErr %v", got, err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Errorf("metricsPathFromEnv() = %q, want %q", got, tt.want)
 			}
 		})
 	}

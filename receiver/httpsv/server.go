@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"sort"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -181,15 +182,21 @@ func configFromEnv() Config {
 	// storage.
 	metricBin := initDumper(60*10, "METRIC_BUFFER")
 
-	metricsPath := os.Getenv("METRICS_PATH")
-	if metricsPath == "" {
-		metricsPath = "/metrics"
-	} else {
+	metricsPath, err := metricsPathFromEnv()
+	if err != nil {
+		log.Fatal(err)
+	}
+	if metricsPath != "/metrics" {
 		log.Printf("metrics at %s\n", metricsPath)
 	}
 
+	listener, err := listenerFromEnv("", 8080)
+	if err != nil {
+		log.Fatal(err)
+	}
+
 	return Config{
-		Listener:    getListener("", 8080),
+		Listener:    listener,
 		MetricsPath: metricsPath,
 		DumpBin:     dumpBin,
 		MetricBin:   metricBin,
@@ -258,37 +265,67 @@ func placesFromEnv() mqttrecv.Places {
 	return places
 }
 
+// The env helpers below return an error for a value that is set but
+// invalid, and configFromEnv exits on it, like for a missing MQTT_BROKER. A
+// typo must not silently fall back to the default: PORT=81l9 used to start
+// on 8080, which in production shows up only as a 502 from nginx.
+
 func initDumper(defaultSize int, keyName string) *databin.DataBin {
-	size := defaultSize
-	sizeVal := os.Getenv(keyName)
-	if sizeVal != "" {
-		parsedSize, err := strconv.Atoi(sizeVal)
-		if err == nil {
-			size = parsedSize
-		}
+	size, err := bufferSizeFromEnv(defaultSize, keyName)
+	if err != nil {
+		log.Fatal(err)
 	}
-
-	if size <= 0 {
-		log.Fatalf("%s must be positive, but got %d\n", keyName, size)
-	}
-
 	log.Printf("DataBin(%s) size:%d\n", keyName, size)
-
 	return databin.NewDataBin(size)
 }
 
-func getListener(defaultListener string, defaultPort uint16) string {
+// bufferSizeFromEnv returns the positive integer in keyName, or defaultSize
+// if it is unset or empty.
+func bufferSizeFromEnv(defaultSize int, keyName string) (int, error) {
+	val := os.Getenv(keyName)
+	if val == "" {
+		return defaultSize, nil
+	}
+	size, err := strconv.Atoi(val)
+	if err != nil || size <= 0 {
+		return 0, fmt.Errorf("%s must be a positive integer, but got %q", keyName, val)
+	}
+	return size, nil
+}
 
-	envPort := os.Getenv("PORT")
+// listenerFromEnv builds "LISTEN:PORT"; each falls back to its default only
+// when unset or empty. PORT must be 1-65535.
+func listenerFromEnv(defaultListener string, defaultPort uint16) (string, error) {
 	listener := os.Getenv("LISTEN")
-
 	if listener == "" {
 		listener = defaultListener
 	}
-	port, _ := strconv.Atoi(envPort)
-	if port > 65535 || port < 1 {
-		port = int(defaultPort)
+
+	port := int(defaultPort)
+	if val := os.Getenv("PORT"); val != "" {
+		p, err := strconv.Atoi(val)
+		if err != nil || p < 1 || p > 65535 {
+			return "", fmt.Errorf("PORT must be 1-65535, but got %q", val)
+		}
+		port = p
 	}
 
-	return fmt.Sprintf("%s:%d", listener, port)
+	return fmt.Sprintf("%s:%d", listener, port), nil
+}
+
+// metricsPathFromEnv returns METRICS_PATH (default /metrics). It must be an
+// absolute path not taken by another endpoint; ServeMux would otherwise
+// panic at startup with a less helpful message.
+func metricsPathFromEnv() (string, error) {
+	path := os.Getenv("METRICS_PATH")
+	if path == "" {
+		return "/metrics", nil
+	}
+	if !strings.HasPrefix(path, "/") {
+		return "", fmt.Errorf("METRICS_PATH must start with /, but got %q", path)
+	}
+	if path == "/dump" || path == "/ws" {
+		return "", fmt.Errorf("METRICS_PATH %q collides with another endpoint", path)
+	}
+	return path, nil
 }

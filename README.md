@@ -8,7 +8,7 @@ receiverディレクトリに移動して ``` go build ```
 
 ## configuration
 
-環境変数から取ってきます。
+環境変数から取ってきます。未設定(空)なら既定値を使い、値が不正なとき(`PORT=81l9`、`DUMP_BUFFER=1200x`、`/`で始まらない`METRICS_PATH`など)は既定値に戻さずエラーを出して起動を止めます。
 
 - PORT: HTTPを受けるポート (default=`8080`)
 - LISTEN: HTTPを受けるホストアドレス (default=`""` INADDR_ANY相当)
