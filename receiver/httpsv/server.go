@@ -81,11 +81,32 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 
 	return &Server{
-		httpServer: &http.Server{Handler: mux},
+		httpServer: newHTTPServer(mux),
 		listener:   ln,
 		sub:        sub,
 		notifier:   notifier,
 	}, nil
+}
+
+// serverTimeouts bound how long one HTTP client can hold a connection
+// (variable only so tests can shorten them). Without them a client that
+// never finishes its headers, or a scraper that stops reading, keeps its
+// connection and goroutine forever. The write timeout covers /dump and
+// /metrics responses only: /ws connections are hijacked, and gorilla clears
+// the deadline on upgrade (Test_server_writeTimeoutSparesWebsocket).
+var serverTimeouts = struct{ readHeader, write, idle time.Duration }{
+	readHeader: 10 * time.Second,
+	write:      30 * time.Second,
+	idle:       120 * time.Second,
+}
+
+func newHTTPServer(h http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: serverTimeouts.readHeader,
+		WriteTimeout:      serverTimeouts.write,
+		IdleTimeout:       serverTimeouts.idle,
+	}
 }
 
 // Addr returns the actual bound address, e.g. useful to read back the port

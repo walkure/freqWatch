@@ -1,7 +1,9 @@
 package httpsv
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"net/http"
 	"sync"
 
@@ -20,26 +22,41 @@ func NewOpenMetricsHandler(db *databin.DataBin) *openmetriucsHandler {
 }
 
 func (h *openmetriucsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-
 	// No data yet (e.g. right after startup, or every sensor down) is still a
 	// healthy exporter: answer 200 with no samples rather than 404, which a
 	// scraper records as the target being down (up=0).
 	mode := getMode(r)
+	flush := mode == "all" && r.URL.Query().Has("flush")
 
-	switch mode {
-	case "all":
-		flush := r.URL.Query().Has("flush")
-		h.sendAllMetrics(w, flush)
-	case "average":
-		h.sendAverageMetrics(w)
-	default:
-		panic("unknown mode:" + mode)
-	}
+	// Render under the lock, write after releasing it. Update (the MQTT
+	// callback) takes the write lock, so writing to a scraper that has
+	// stopped reading while holding the lock would stall all ingestion
+	// (/dump and /ws too), not just /metrics.
+	var buf bytes.Buffer
+	func() {
+		if flush {
+			// Serving and emptying the buffers must be one step, or two
+			// concurrent flush scrapes would both serve the same samples.
+			h.mu.Lock()
+			defer h.mu.Unlock()
+		} else {
+			h.mu.RLock()
+			defer h.mu.RUnlock()
+		}
+		switch mode {
+		case "all":
+			h.sendAllMetrics(&buf, flush)
+		case "average":
+			h.sendAverageMetrics(&buf)
+		default:
+			panic("unknown mode:" + mode)
+		}
+	}()
+
+	w.Write(buf.Bytes())
 }
 
-func (h *openmetriucsHandler) sendAverageMetrics(w http.ResponseWriter) {
+func (h *openmetriucsHandler) sendAverageMetrics(w io.Writer) {
 	places := h.db.ListRingBuffer()
 	fmt.Fprintln(w, "# HELP power_freq The frequency of power line.\n# TYPE power_freq gauge")
 	for _, place := range places {
@@ -62,7 +79,7 @@ func (h *openmetriucsHandler) sendAverageMetrics(w http.ResponseWriter) {
 
 }
 
-func (h *openmetriucsHandler) sendAllMetrics(w http.ResponseWriter, flush bool) {
+func (h *openmetriucsHandler) sendAllMetrics(w io.Writer, flush bool) {
 	places := h.db.ListRingBuffer()
 	fmt.Fprintln(w, "# HELP power_freq The frequency of power line.\n# TYPE power_freq gauge")
 	for _, place := range places {
