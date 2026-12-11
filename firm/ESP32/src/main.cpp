@@ -1,25 +1,24 @@
 #include <Arduino.h>
 
-#include <float.h>
-//#include <WiFi.h>
-#include <Ambient.h>
 #include <ESPmDNS.h>
+#include <WiFi.h>
 #include <Wire.h>
+#include <math.h>
+#include <sys/time.h>
 #include "AQM1602LCD.h"
-#include <WiFiClient.h>
 
 #include <const.h>
 
-#include <handlers.h>
+#include <MqttUplink.h>
 #include <captures.h>
-#include <util.h>
 #include <constexpr.h>
-#include <sender.h>
+#include <handlers.h>
 
-WiFiClient amb_client;
-Ambient ambient;
+// MQTTの送信が順調だと確かめられない状態(PUBACKが来ない・つながらない)がこれだけ続いたら再起動する
+constexpr uint32_t UNHEALTHY_RESTART_MS = 10 * 60 * 1000;
 
-void IRAM_ATTR onInterval();
+// WiFiが切れたままのとき、WiFi.reconnect()を試す間隔(自動再接続だけでは戻らないことがあるため)
+constexpr uint32_t WIFI_RECONNECT_INTERVAL_MS = 30 * 1000;
 
 void setup()
 {
@@ -29,8 +28,15 @@ void setup()
   Wire.begin(); // join i2c bus (address optional for master)
   AQMI2CLCD.setup();
 
+  // WiFiのイベントを受けるため、WiFi.begin()より前に呼ぶ
+  mqttUplinkSetup();
+
+  // payloadのtはepoch秒なのでタイムゾーンは関係ない(ESP8266ファームに合わせてJSTにしておく)
+  configTime(9 * 3600, 0, "ntp.jst.mfeed.ad.jp", "ntp.nict.jp", "time.google.com");
+
   Serial.println("Setting up WiFi");
-  // WiFi Setup
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_STA);
   WiFi.begin(wifi_ssid, wifi_passwd);
   while (WiFi.status() != WL_CONNECTED)
   { //  Wi-Fiアクセスポイントへの接続待ち
@@ -43,8 +49,6 @@ void setup()
   AQMI2CLCD.print(WiFi.SSID());
   AQMI2CLCD.setLocate(0, 1);
   AQMI2CLCD.print(WiFi.localIP());
-  // setup ambient
-  ambient.begin(ambient_ch, ambient_key, &amb_client);
 
   // Setup MCPWM to input capture
   Serial.println("Setting up MCPWM init");
@@ -53,104 +57,96 @@ void setup()
   // Webサーバーを起動
   handlerSetup();
 
-  TimerSetup(0, onInterval, 1 * 1000 * 1000);
-
   Serial.println("Setting up done");
 }
 
-portMUX_TYPE intervalMux = portMUX_INITIALIZER_UNLOCKED;
-volatile bool bInterval = false;
-void IRAM_ATTR onInterval()
+// LCDの2行目(16文字)。通常はIPアドレス、MQTTが切れている間は送信待ちの件数
+void showLinkState()
 {
-  portENTER_CRITICAL_ISR(&intervalMux);
-  bInterval = true;
-  portEXIT_CRITICAL_ISR(&intervalMux);
+  char line[17];
+  if (mqttUplinkConnected())
+  {
+    snprintf(line, sizeof(line), "%-16s", WiFi.localIP().toString().c_str());
+  }
+  else
+  {
+    snprintf(line, sizeof(line), "MQTT DOWN q=%-4u", (unsigned)mqttUplinkQueueLength());
+  }
+  AQMI2CLCD.setLocate(0, 1);
+  AQMI2CLCD.print(line);
 }
 
-// 連続でこの回数(≒秒)送信に失敗したら再起動する
-const uint16_t maxSendFailures = 300;
-
-volatile uint8_t ambientCount = 0;
-volatile extern float metricFreq;
-void loop()
+// 1秒ぶんの測定を締める。nowは今始まった実時刻の秒で、締めた区間は[now-1, now]
+void closeSecond(time_t now)
 {
-  handleClient();
-  if (!bInterval)
-  {
-    return;
-  }
-
-  portENTER_CRITICAL_ISR(&intervalMux);
-  bInterval = false;
-  portEXIT_CRITICAL_ISR(&intervalMux);
-
   float simple, filtered;
   get_captured_freqs(&simple, &filtered);
   metricFreq = filtered;
-  static float old_freq = 0;
-  if (fabs(old_freq - filtered) < DBL_EPSILON)
-  {
-    Serial.println("Value not changed");
-    AQMI2CLCD.returnHome();
-    AQMI2CLCD.print("N.C.           ");
-    return;
-  }
-  // dumpSerial(simple,filtered);
 
-  // Wi-Fiが切れていたら再接続を試みる
-  if (WiFi.status() != WL_CONNECTED)
+  char fbuff[16];
+  if (filtered > 0)
   {
+    dtostrf(filtered, 6, 4, fbuff);
+    // NTPに合う前の秒は実時刻が分からないので送らない(起動直後の数秒だけ)
+    if (epochValid(now))
+    {
+      mqttUplinkPush((uint32_t)lroundf(filtered * 10000.0f), now);
+    }
+  }
+  else
+  {
+    // 範囲内のパルスが1つも無かった。値を作らず、この秒は送らない
+    strcpy(fbuff, "NO SIGNAL");
+  }
+
+  char line[17];
+  snprintf(line, sizeof(line), "%-16s", filtered > 0 ? (String(fbuff) + "Hz").c_str() : fbuff);
+  AQMI2CLCD.returnHome();
+  AQMI2CLCD.print(line);
+  showLinkState();
+
+  Serial.printf("%ld %s q=%u%s\n", (long)now, fbuff, (unsigned)mqttUplinkQueueLength(),
+                mqttUplinkConnected() ? "" : " (MQTT down)");
+}
+
+void loop()
+{
+  handleClient();
+  mqttUplinkLoop();
+
+  // 実時刻の秒が変わったら、その直前の1秒を締める(payloadのt=Nが区間[N-1, N]を指すように、
+  // 区切りを実時刻の秒に揃える)
+  static time_t lastSec = 0;
+  time_t now = time(nullptr);
+  if (now != lastSec)
+  {
+    bool contiguous = (lastSec != 0 && now == lastSec + 1);
+    lastSec = now;
+    if (contiguous)
+    {
+      closeSecond(now);
+    }
+    else
+    {
+      // 起動直後・NTPで時計が跳んだとき・loop()が1秒以上止まったときは、締める区間が1秒ちょうどに
+      // ならないので捨てる(tの指す区間と中身をずらさない)
+      float simple, filtered;
+      get_captured_freqs(&simple, &filtered);
+    }
+  }
+
+  static uint32_t lastWifiReconnectMs = 0;
+  if (!WiFi.isConnected() && (uint32_t)(millis() - lastWifiReconnectMs) >= WIFI_RECONNECT_INTERVAL_MS)
+  {
+    lastWifiReconnectMs = millis();
     Serial.println("WiFi disconnected. reconnecting");
     WiFi.reconnect();
   }
 
-  char fbuff[16];
-  dtostrf(filtered, 6, 4, fbuff);
-  static uint16_t sendFailures = 0;
-  if (sendFreqMetric(fbuff))
+  if ((uint32_t)(millis() - mqttUplinkLastHealthyMs()) >= UNHEALTHY_RESTART_MS)
   {
-    if (sendFailures > 0)
-    {
-      // 復旧したら2行目をIPアドレス表示に戻す
-      AQMI2CLCD.setLocate(0, 1);
-      AQMI2CLCD.print("                ");
-      AQMI2CLCD.setLocate(0, 1);
-      AQMI2CLCD.print(WiFi.localIP());
-    }
-    sendFailures = 0;
-  }
-  else
-  {
-    sendFailures++;
-    if (sendFailures >= maxSendFailures)
-    {
-      // 送信失敗が続いたら再起動して復旧を試みる
-      Serial.println("too many send failures. restarting");
-      ESP.restart();
-    }
-    // 送信失敗中は2行目に失敗回数を表示
-    char ebuff[17];
-    snprintf(ebuff, sizeof(ebuff), "SEND ERR %-7u", sendFailures);
-    AQMI2CLCD.setLocate(0, 1);
-    AQMI2CLCD.print(ebuff);
-  }
-  AQMI2CLCD.returnHome();
-  AQMI2CLCD.print(fbuff);
-  Serial.print(fbuff);
-
-  if (ambientCount > 30)
-  {
-    ambientCount = 0;
-    ambient.set(1, fbuff);
-    ambient.send();
-    AQMI2CLCD.print("Hz *      ");
-    Serial.println("Hz sent.");
-  }
-  else
-  {
-    ambientCount++;
-    AQMI2CLCD.print("Hz        ");
-    Serial.println("Hz");
+    // 再接続の処理で戻らないまま送れない状態が続いたら、再起動して復旧を試みる
+    Serial.println("MQTT unhealthy for too long. restarting");
+    ESP.restart();
   }
 }
-

@@ -1,11 +1,24 @@
 #include <stdint.h>
 
-const char* wifi_ssid = "_SSID_";
-const char* wifi_passwd = "_PASSWORD_";
+const char *wifi_ssid = "_SSID_";
+const char *wifi_passwd = "_PASSWORD_";
 
-const extern uint16_t ambient_ch = 114514;
-const char* ambient_key = "HOGEHOGE";
+// 機器ID。topicは <mqtt_topic_prefix><device_id>、clientIdは freq-esp32-<device_id>
+const char *device_id = "kyoto-esp32";
 
-const char *metric_base = "http://example.com/do";
-const char *metric_key = "_SHARE_KEY_";
-const char *metric_place = "kyoto";
+// --- WireGuard(ESP8266など他の機器とは別の鍵にすること。同じ鍵の機器が2台あるとピアのendpointが入れ替わり続ける) ---
+const char *wg_private_key = "WG_DEVICE_PRIVATE_KEY";
+const char *wg_preshared_key = ""; // WireGuardの事前共有鍵(base64、wg genpsk)。使わないなら空文字列
+const char *wg_peer_public_key = "WG_SERVER_PUBLIC_KEY";
+const char *wg_endpoint_host = "WG_ENDPOINT_HOST_OR_IP";
+extern const uint16_t wg_endpoint_port = 51820;
+const char *wg_local_address = "10.x.x.x";
+const char *wg_netmask = "255.255.255.0";
+
+// --- MQTT ---
+const char *mqtt_broker_tunnel_ip = "10.x.x.y";
+extern const uint16_t mqtt_broker_port = 1883;
+const char *mqtt_username = ""; // 空="MQTTレベルの認証なし"
+const char *mqtt_password = "";
+// topicの先頭。試験用には"test/freq/"にすると本番のreceiverに拾われない
+const char *mqtt_topic_prefix = "power/freq/";
