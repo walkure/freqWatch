@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/walkure/freqWatch/databin"
 )
@@ -131,6 +132,7 @@ power_freq{place="test1"} 60.012000 2000
 
 func Test_openmetrics_handlerAverage(t *testing.T) {
 	h := NewOpenMetricsHandler(databin.NewDataBin(10))
+	h.now = func() time.Time { return time.Unix(5, 0) }
 
 	req := httptest.NewRequest("GET", "/metrics?mode=average", nil)
 	res := httptest.NewRecorder()
@@ -155,6 +157,7 @@ power_freq{place="test1"} 55.0120
 
 func Test_openmetrics_handlerAverageAfterFlush(t *testing.T) {
 	h := NewOpenMetricsHandler(databin.NewDataBin(10))
+	h.now = func() time.Time { return time.Unix(5, 0) }
 	h.Update("test1", &databin.FreqDatum{Freq: 60.0120, Epoch: 2})
 
 	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/metrics?flush", nil))
