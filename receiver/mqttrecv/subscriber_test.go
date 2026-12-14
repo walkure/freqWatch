@@ -3,6 +3,7 @@ package mqttrecv
 import (
 	"reflect"
 	"testing"
+	"time"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 	"github.com/walkure/freqWatch/databin"
@@ -80,10 +81,17 @@ func Test_parsePayload(t *testing.T) {
 		{"50Hz reading at 60Hz place", `{"t":1723200000,"f":50.001}`, 60, true, 0, 0},
 		{"zero epoch", `{"t":0,"f":50.124}`, 50, true, 0, 0},
 		{"negative epoch", `{"t":-1,"f":50.124}`, 50, true, 0, 0},
+		{"before 2020", `{"t":1577836799,"f":50.124}`, 50, true, 0, 0},
+		{"2020-01-01", `{"t":1577836800,"f":50.124}`, 50, false, 50.124, 1577836800},
+		{"seconds since boot (no clock)", `{"t":3600,"f":50.124}`, 50, true, 0, 0},
+		{"milliseconds", `{"t":1723200000000,"f":50.124}`, 50, true, 0, 0},
+		{"just within future margin", `{"t":1723200300,"f":50.124}`, 50, false, 50.124, 1723200300},
+		{"beyond future margin", `{"t":1723200301,"f":50.124}`, 50, true, 0, 0},
+		{"long backlog is kept", `{"t":1722600000,"f":50.124}`, 50, false, 50.124, 1722600000},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			datum, err := parsePayload([]byte(tt.payload), tt.nominal)
+			datum, err := parsePayload([]byte(tt.payload), tt.nominal, time.Unix(1723200000, 0))
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("parsePayload() error = %v, wantErr %v", err, tt.wantErr)
 			}
@@ -127,20 +135,20 @@ func Test_onMessage_placeTable(t *testing.T) {
 	})
 
 	for _, m := range []struct{ topic, payload string }{
-		{"power/freq/esp-a", `{"t":100,"f":60.01}`},   // -> kyoto
-		{"power/freq/pc817b", `{"t":101,"f":49.99}`},  // -> tokyo
-		{"power/freq/kyoto", `{"t":102,"f":60.02}`},   // place ID, not a device: dropped
-		{"power/freq/unknown", `{"t":103,"f":60.03}`}, // not in table: dropped
-		{"power/freq/esp-a", `{"t":104,"f":50.0}`},    // out of 60Hz range: dropped
-		{"power/freq/esp-a/status", `{"up":1}`},       // auxiliary: dropped
-		{"test/freq/esp-a", `{"t":105,"f":60.05}`},    // other prefix: dropped
+		{"power/freq/esp-a", `{"t":1723200100,"f":60.01}`},   // -> kyoto
+		{"power/freq/pc817b", `{"t":1723200101,"f":49.99}`},  // -> tokyo
+		{"power/freq/kyoto", `{"t":1723200102,"f":60.02}`},   // place ID, not a device: dropped
+		{"power/freq/unknown", `{"t":1723200103,"f":60.03}`}, // not in table: dropped
+		{"power/freq/esp-a", `{"t":1723200104,"f":50.0}`},    // out of 60Hz range: dropped
+		{"power/freq/esp-a/status", `{"up":1}`},              // auxiliary: dropped
+		{"test/freq/esp-a", `{"t":1723200105,"f":60.05}`},    // other prefix: dropped
 	} {
 		s.onMessage(nil, fakeMessage{topic: m.topic, payload: []byte(m.payload)})
 	}
 
 	want := []got{
-		{"kyoto", databin.FreqDatum{Epoch: 100, Freq: 60.01}},
-		{"tokyo", databin.FreqDatum{Epoch: 101, Freq: 49.99}},
+		{"kyoto", databin.FreqDatum{Epoch: 1723200100, Freq: 60.01}},
+		{"tokyo", databin.FreqDatum{Epoch: 1723200101, Freq: 49.99}},
 	}
 	if !reflect.DeepEqual(received, want) {
 		t.Errorf("received %+v, want %+v", received, want)

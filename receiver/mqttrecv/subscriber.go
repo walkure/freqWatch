@@ -153,7 +153,7 @@ func (s *Subscriber) onMessage(_ mqtt.Client, msg mqtt.Message) {
 		return
 	}
 
-	datum, err := parsePayload(msg.Payload(), place.Nominal)
+	datum, err := parsePayload(msg.Payload(), place.Nominal, time.Now())
 	if err != nil {
 		log.Printf("MQTT: invalid payload on topic %q: %v\n", msg.Topic(), err)
 		return
@@ -216,9 +216,23 @@ func deviceFromTopic(prefix, topic string) (string, bool) {
 	return device, true
 }
 
+// minEpoch and maxFutureSkew bound a reading's t. The publishers only send
+// NTP-synced time, so anything outside is a bug (seconds since boot, t in
+// milliseconds, a clock gone wrong): it would be rejected by Prometheus /
+// VictoriaMetrics as too far in the future, or, on /ws, stall the live
+// stream until the 1 h rewind rule in epochGate lets real readings through
+// again. There is deliberately no "too old" bound relative to now: the
+// persistent session can deliver hours or days of genuine backlog after the
+// receiver was down.
+const (
+	minEpoch      = 1577836800 // 2020-01-01T00:00:00Z
+	maxFutureSkew = 5 * time.Minute
+)
+
 // parsePayload decodes {"t":epoch,"f":freq} and rejects a frequency more than
-// freqTolerance away from nominal, or a non-positive epoch.
-func parsePayload(payload []byte, nominal float64) (*databin.FreqDatum, error) {
+// freqTolerance away from nominal, or an epoch before minEpoch or more than
+// maxFutureSkew after now.
+func parsePayload(payload []byte, nominal float64, now time.Time) (*databin.FreqDatum, error) {
 	var datum databin.FreqDatum
 	if err := json.Unmarshal(payload, &datum); err != nil {
 		return nil, err
@@ -227,8 +241,11 @@ func parsePayload(payload []byte, nominal float64) (*databin.FreqDatum, error) {
 	if datum.Freq < nominal-freqTolerance || datum.Freq > nominal+freqTolerance {
 		return nil, fmt.Errorf("freq out of range: %f", datum.Freq)
 	}
-	if datum.Epoch <= 0 {
-		return nil, fmt.Errorf("invalid epoch: %d", datum.Epoch)
+	if datum.Epoch < minEpoch {
+		return nil, fmt.Errorf("epoch too old: %d", datum.Epoch)
+	}
+	if limit := now.Add(maxFutureSkew).Unix(); datum.Epoch > limit {
+		return nil, fmt.Errorf("epoch %d is more than %s ahead of now", datum.Epoch, maxFutureSkew)
 	}
 
 	return &datum, nil
