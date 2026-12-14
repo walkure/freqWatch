@@ -336,6 +336,27 @@ class WindowerTest(unittest.TestCase):
         w.add(r, arr)
         self.assertEqual(dict(w.emit(0.0, arr + 0.001)).get(105), 600000)
 
+    def test_reports_resuming_after_wait_timeout_give_no_bad_value(self):
+        # 区切りの報告の後ろの報告が待ち時間(2秒)を過ぎても渡されず、区間の最後として扱った後に、同じ区間の
+        # 報告がまとめて渡される。次の秒はその報告から数えるが、外れた値を出さない
+        # (以前は当てはめた時刻が0のまま残り、5.6Hzが出た)
+        for k in (0, 2):
+            reps = make_reports(freq=60.0, dur=30)
+            w = SecondWindower(boundary_fit_k=k)
+            out = []
+            i = 0
+            for sec in range(101, 135):
+                now = sec + 0.02
+                if not (110.1 <= now < 112.5):  # この間は報告が渡されず、emit()だけ呼ばれる
+                    while i < len(reps) and reps[i][0] <= now:
+                        w.add(reps[i][1], reps[i][0])
+                        i += 1
+                out += w.emit(0.0, now)
+            self.assertGreater(w.stats.tail_drop, 0, k)
+            self.assertGreater(len(out), 20, k)
+            for t, f in out:
+                self.assertAlmostEqual(f, 600000, delta=3, msg=(k, t))
+
     def test_fit_thins_out_shifted_boundary(self):
         # 区切りの報告が30tick(20µs、wBndでは数えない大きさ)ずれたとき、当てはめると誤差が約1/5になる
         reps = make_reports(dur=20)

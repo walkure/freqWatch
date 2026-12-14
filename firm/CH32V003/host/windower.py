@@ -302,7 +302,10 @@ class SecondWindower:
                     last_of_seg = not after
                 head_of_seg = not before
             shifted = False
-            b_fit = 0
+            # 当てはめない区切り(区間の最後として出さなかった秒)も次の秒の起点に残るので、ts そのものを持たせておく。
+            # 後ろの報告が待ちきれずに届かなかっただけで同じ区間が続いていれば、次の秒はこの報告から数える。
+            # 0のままにすると、その次の秒が「時刻0から」の長さで計算され、5.6Hzのような値が出た(テストで確認)
+            b_fit = b.ts64 * FIT_SCALE if b is not None else 0
             if b is None:
                 self.stats.no_boundary += 1
             elif last_of_seg:
