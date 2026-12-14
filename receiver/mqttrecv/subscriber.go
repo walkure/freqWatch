@@ -15,10 +15,10 @@ import (
 type ReceiveCallback func(place string, datum *databin.FreqDatum)
 
 const (
-	// connectRetryInterval matches the 5 s reconnect interval of the
+	// defaultConnectRetryInterval matches the 5 s reconnect interval of the
 	// (now removed) AVR-side Python publisher, so recovery behaviour is
 	// consistent across the freq_recv MQTT clients.
-	connectRetryInterval = 5 * time.Second
+	defaultConnectRetryInterval = 5 * time.Second
 
 	subscribeRetryInterval = 5 * time.Second
 )
@@ -40,6 +40,10 @@ type Config struct {
 	// Places maps each device ID to the place its readings are recorded
 	// as. Readings from devices not listed here are dropped.
 	Places Places
+	// ConnectRetryInterval is the wait between attempts of the initial
+	// connection; zero means defaultConnectRetryInterval (5 s). Tests
+	// shorten it so one failed loopback connect doesn't cost 5 s.
+	ConnectRetryInterval time.Duration
 }
 
 type Subscriber struct {
@@ -74,7 +78,7 @@ func (s *Subscriber) Start() error {
 		SetCleanSession(false).
 		SetAutoReconnect(true).
 		SetConnectRetry(true).
-		SetConnectRetryInterval(connectRetryInterval).
+		SetConnectRetryInterval(s.connectRetryInterval()).
 		// With CleanSession=false the broker sends the session's queued
 		// QoS1 messages right after CONNACK, possibly before onConnect has
 		// subscribed (which is what registers the per-subscription
@@ -102,6 +106,13 @@ func (s *Subscriber) Start() error {
 	s.client = mqtt.NewClient(opts)
 	s.client.Connect()
 	return nil
+}
+
+func (s *Subscriber) connectRetryInterval() time.Duration {
+	if s.cfg.ConnectRetryInterval > 0 {
+		return s.cfg.ConnectRetryInterval
+	}
+	return defaultConnectRetryInterval
 }
 
 // testHookBeforeSubscribe, if set (tests only), runs in onConnect before the

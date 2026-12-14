@@ -17,6 +17,8 @@ import (
 	"github.com/walkure/freqWatch/databin"
 )
 
+// startBroker starts an embedded broker on a listener that is already bound
+// (see startTestBroker in e2e/helpers_test.go for why not pick-then-rebind).
 func startBroker(t *testing.T) string {
 	t.Helper()
 
@@ -24,33 +26,18 @@ func startBroker(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	addr := ln.Addr().String()
-	ln.Close()
 
 	server := mqttserver.New(&mqttserver.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	if err := server.AddHook(new(auth.AllowHook), nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := server.AddListener(listeners.NewTCP(listeners.Config{ID: "t", Address: addr})); err != nil {
+	if err := server.AddListener(listeners.NewNet("t", ln)); err != nil {
 		t.Fatal(err)
 	}
 	go server.Serve()
 	t.Cleanup(func() { server.Close() })
 
-	// Serve opens the listener asynchronously: wait until it accepts.
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		conn, err := net.DialTimeout("tcp", addr, 200*time.Millisecond)
-		if err == nil {
-			conn.Close()
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("broker never started listening on %s: %v", addr, err)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	return "tcp://" + addr
+	return "tcp://" + ln.Addr().String()
 }
 
 // TestSubscriber_PersistentSessionBacklog: readings published while the
@@ -70,6 +57,9 @@ func TestSubscriber_PersistentSessionBacklog(t *testing.T) {
 		ClientID:    "recv-backlog",
 		TopicPrefix: "power/freq/",
 		Places:      Places{"dev": {ID: "place", Nominal: 50}},
+		// A loopback connect occasionally fails on the Windows dev machine
+		// under parallel test load (see loopbackRetry in e2e/helpers_test.go).
+		ConnectRetryInterval: 200 * time.Millisecond,
 	}
 	callback := func(_ string, d *databin.FreqDatum) {
 		mu.Lock()
@@ -94,8 +84,9 @@ func TestSubscriber_PersistentSessionBacklog(t *testing.T) {
 		}
 	}
 
-	pub := mqtt.NewClient(mqtt.NewClientOptions().AddBroker(broker).SetClientID("pub"))
-	if tok := pub.Connect(); !tok.WaitTimeout(5*time.Second) || tok.Error() != nil {
+	pub := mqtt.NewClient(mqtt.NewClientOptions().AddBroker(broker).SetClientID("pub").
+		SetConnectRetry(true).SetConnectRetryInterval(200 * time.Millisecond))
+	if tok := pub.Connect(); !tok.WaitTimeout(10*time.Second) || tok.Error() != nil {
 		t.Fatalf("publisher connect: %v", tok.Error())
 	}
 	defer pub.Disconnect(250)

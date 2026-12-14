@@ -43,35 +43,33 @@ var testPlaces = mqttrecv.Places{
 	"dev-renamed": {ID: "renamed", Nominal: 60},
 }
 
+// loopbackRetry is how soon a test MQTT client retries a failed connect. On
+// the Windows dev machine a loopback connect to a listening port now and then
+// fails after ~1 s (connectex "did not properly respond") while the test
+// packages run in parallel; plain net.Dial reproduces it too, so it is the OS,
+// not paho or mochi. Without a retry a test publisher fails outright, and the
+// receiver's production retry interval (5 s) outlasts the tests' waits.
+const loopbackRetry = 200 * time.Millisecond
+
 // safeID turns a (sub)test name into something usable as an MQTT client ID
 // / listener ID (subtest names contain "/", which both libraries dislike).
 func safeID(t *testing.T) string {
 	return strings.ReplaceAll(t.Name(), "/", "_")
 }
 
-// reserveAddr picks a free loopback TCP port by briefly binding to it. There
-// is an inherent, small TOCTOU window between this and the caller actually
-// binding the address — acceptable for short-lived local tests.
-func reserveAddr(t *testing.T) string {
+// startTestBroker starts an embedded, allow-all MQTT broker on an ephemeral
+// loopback port and returns its "tcp://host:port" broker URL.
+//
+// The broker gets a listener that is already bound (listeners.NewNet), so the
+// port is ours from the start, with no gap between picking a free port and
+// binding it in which another test package could take it.
+func startTestBroker(t *testing.T) string {
 	t.Helper()
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("reserve port: %v", err)
+		t.Fatalf("listen: %v", err)
 	}
-	addr := ln.Addr().String()
-	if err := ln.Close(); err != nil {
-		t.Fatalf("release reserved port: %v", err)
-	}
-	return addr
-}
-
-// startTestBroker starts an embedded, allow-all MQTT broker on an ephemeral
-// loopback port and returns its "tcp://host:port" broker URL.
-func startTestBroker(t *testing.T) string {
-	t.Helper()
-
-	addr := reserveAddr(t)
 
 	server := mqttserver.New(&mqttserver.Options{
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -79,8 +77,7 @@ func startTestBroker(t *testing.T) string {
 	if err := server.AddHook(new(auth.AllowHook), nil); err != nil {
 		t.Fatalf("AddHook: %v", err)
 	}
-	tcp := listeners.NewTCP(listeners.Config{ID: "e2e-" + safeID(t), Address: addr})
-	if err := server.AddListener(tcp); err != nil {
+	if err := server.AddListener(listeners.NewNet("e2e-"+safeID(t), ln)); err != nil {
 		t.Fatalf("AddListener: %v", err)
 	}
 
@@ -98,29 +95,9 @@ func startTestBroker(t *testing.T) string {
 		}
 	})
 
-	waitListening(t, addr)
-	return "tcp://" + addr
-}
-
-// waitListening waits until addr accepts TCP connections. The broker's
-// Serve() opens its listeners asynchronously, so without this a client can
-// dial before the port is open; on Windows that fails only after ~1 s, and
-// paho does not retry the initial connect of a test publisher.
-func waitListening(t *testing.T, addr string) {
-	t.Helper()
-
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		conn, err := net.DialTimeout("tcp", addr, 200*time.Millisecond)
-		if err == nil {
-			conn.Close()
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("broker never started listening on %s: %v", addr, err)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	// Connections made before Serve starts accepting wait in the listen
+	// backlog, so there is nothing to wait for here.
+	return "tcp://" + ln.Addr().String()
 }
 
 // startTestServer starts the receiver (httpsv.Server) wired to brokerURL on
@@ -138,6 +115,8 @@ func startTestServer(t *testing.T, brokerURL string) string {
 			ClientID:    "recv-" + safeID(t),
 			TopicPrefix: topicPrefix,
 			Places:      testPlaces,
+			// See loopbackRetry.
+			ConnectRetryInterval: loopbackRetry,
 		},
 	}
 
@@ -173,10 +152,11 @@ func startTestServer(t *testing.T, brokerURL string) string {
 func newTestPublisher(t *testing.T, brokerURL string) paho.Client {
 	t.Helper()
 
-	opts := paho.NewClientOptions().AddBroker(brokerURL).SetClientID("pub-" + safeID(t))
+	opts := paho.NewClientOptions().AddBroker(brokerURL).SetClientID("pub-" + safeID(t)).
+		SetConnectRetry(true).SetConnectRetryInterval(loopbackRetry)
 	c := paho.NewClient(opts)
 	tok := c.Connect()
-	if !tok.WaitTimeout(5 * time.Second) {
+	if !tok.WaitTimeout(10 * time.Second) {
 		t.Fatal("publisher connect timed out")
 	}
 	if err := tok.Error(); err != nil {
