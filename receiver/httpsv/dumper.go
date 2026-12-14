@@ -10,14 +10,23 @@ import (
 )
 
 type dumperHandler struct {
-	db        *databin.DataBin
-	mu        sync.RWMutex
+	db *databin.DataBin
+	mu sync.RWMutex
+	// jsonCache holds the built /dump JSON per place. gen counts each
+	// place's invalidations, so generateJSON can tell that a write landed
+	// while it was building and not cache what it built (see there).
 	jsonCache map[string]string
+	gen       map[string]uint64
 }
+
+// testHookBeforeCacheStore, if set (tests only), runs in generateJSON after
+// the JSON is built and before it is cached.
+var testHookBeforeCacheStore func()
 
 func NewDumperHandler(db *databin.DataBin) *dumperHandler {
 	return &dumperHandler{
 		jsonCache: make(map[string]string),
+		gen:       make(map[string]uint64),
 		db:        db,
 	}
 }
@@ -26,19 +35,16 @@ func (h *dumperHandler) InvalidateJsonCache(place string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	delete(h.jsonCache, place)
+	h.gen[place]++
 }
 
 func (h *dumperHandler) generateJSON(place string) string {
-
-	if jsonBody := func(place string) string {
-		h.mu.RLock()
-		defer h.mu.RUnlock()
-		if cache, ok := h.jsonCache[place]; ok {
-			return cache
-		}
-		return ""
-	}(place); jsonBody != "" {
-		return jsonBody
+	h.mu.RLock()
+	cache, cached := h.jsonCache[place]
+	startGen := h.gen[place]
+	h.mu.RUnlock()
+	if cached {
+		return cache
 	}
 
 	dbr := h.db.LookupRingBuffer(place)
@@ -46,7 +52,7 @@ func (h *dumperHandler) generateJSON(place string) string {
 		return ""
 	}
 
-	jsonData := make([]string, 0, 600)
+	jsonData := make([]string, 0, dbr.Length())
 	dbr.PeekFromNewer(func(d *databin.FreqDatum) bool {
 		jsonData = append(jsonData, d.ToJSON())
 		return false
@@ -54,9 +60,19 @@ func (h *dumperHandler) generateJSON(place string) string {
 
 	jsonBody := fmt.Sprintf("[%s]", strings.Join(jsonData, ","))
 
+	if testHookBeforeCacheStore != nil {
+		testHookBeforeCacheStore()
+	}
+
+	// A write that landed after startGen was read may or may not be in
+	// jsonBody; serving it this once is fine, but caching it could pin the
+	// pre-write JSON until the next write, which for a stopped sensor
+	// never comes.
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.jsonCache[place] = jsonBody
+	if h.gen[place] == startGen {
+		h.jsonCache[place] = jsonBody
+	}
 
 	return jsonBody
 }

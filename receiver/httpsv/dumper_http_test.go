@@ -67,3 +67,25 @@ func Test_Dumper_foundHeaders(t *testing.T) {
 		t.Errorf("body = %s", got)
 	}
 }
+
+// A write landing while /dump is building its JSON must not leave the
+// pre-write JSON cached: with no further write (a sensor that stopped) it
+// would be served forever, missing the newest points.
+func Test_Dumper_writeDuringBuildNotLostFromCache(t *testing.T) {
+	h := NewDumperHandler(databin.NewDataBin(10))
+	h.Update("kyoto", &databin.FreqDatum{Epoch: 1, Freq: 60})
+
+	testHookBeforeCacheStore = func() {
+		testHookBeforeCacheStore = nil // once
+		h.Update("kyoto", &databin.FreqDatum{Epoch: 2, Freq: 60})
+	}
+	t.Cleanup(func() { testHookBeforeCacheStore = nil })
+
+	if got := serveDump(t, h, "kyoto").Body.String(); got != `[{"t":1,"f":60}]` {
+		t.Fatalf("first /dump = %s", got)
+	}
+	want := `[{"t":2,"f":60},{"t":1,"f":60}]`
+	if got := serveDump(t, h, "kyoto").Body.String(); got != want {
+		t.Errorf("second /dump = %s, want %s", got, want)
+	}
+}
