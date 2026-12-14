@@ -24,9 +24,9 @@ int64_t absI64(int64_t v) {
 
 } // namespace
 
-FreqWindower::FreqWindower()
-    : tickHz_(TICK_HZ_DEFAULT), boot_(0), haveLastTs_(false), lastTs32_(0), ts64_(0), offs_(), offsCount_(0), offsHead_(0),
-      reps_(), head_(0), count_(0), haveNextSec_(false), nextSec_(0), havePrevBound_(false), prevBound_(), stats_() {}
+FreqWindower::FreqWindower(uint32_t boundaryFitK)
+    : fitK_(boundaryFitK), tickHz_(TICK_HZ_DEFAULT), boot_(0), haveLastTs_(false), lastTs32_(0), ts64_(0), offs_(), offsCount_(0), offsHead_(0),
+      reps_(), head_(0), count_(0), haveNextSec_(false), nextSec_(0), havePrevBound_(false), prevBound_(), prevBoundFit_(0), stats_() {}
 
 void FreqWindower::onBoot(uint32_t tickHz) {
   boot_++;
@@ -96,14 +96,62 @@ void FreqWindower::add(uint32_t seg, uint32_t n, uint32_t ts, int64_t arrivalUs)
   count_++;
 }
 
-bool FreqWindower::freqBetween(const Rep &a, const Rep &b, uint32_t tickHz, uint32_t *out) {
-  if (a.boot != b.boot || a.seg != b.seg || b.n <= a.n || b.ts64 <= a.ts64) {
+bool FreqWindower::freqBetween(const Rep &a, int64_t aFit, const Rep &b, int64_t bFit, uint32_t *out) const {
+  if (fitK_ == 0) {
+    // 以前の方式: 区切りの報告のtsそのもの
+    if (a.boot != b.boot || a.seg != b.seg || b.n <= a.n || b.ts64 <= a.ts64) {
+      return false;
+    }
+    uint64_t dn = (uint64_t)(b.n - a.n);
+    uint64_t dts = b.ts64 - a.ts64;
+    *out = (uint32_t)((dn * tickHz_ * 10000ULL + dts / 2) / dts);
+    return true;
+  }
+  if (a.boot != b.boot || a.seg != b.seg || b.n <= a.n || bFit <= aFit) {
     return false;
   }
   uint64_t dn = (uint64_t)(b.n - a.n);
-  uint64_t dts = b.ts64 - a.ts64;
-  *out = (uint32_t)((dn * tickHz * 10000ULL + dts / 2) / dts);
+  uint64_t dts = (uint64_t)(bFit - aFit);
+  *out = (uint32_t)((dn * tickHz_ * 10000ULL * (uint64_t)FIT_SCALE + dts / 2) / dts);
   return true;
+}
+
+int64_t FreqWindower::fitTsScaled(size_t bi) {
+  const Rep &b = at(bi);
+  const int64_t raw = (int64_t)b.ts64 * FIT_SCALE;
+  if (fitK_ == 0) {
+    return raw;
+  }
+  // 区切りの報告からの相対値で計算する(xは±数十周期、yは±数十万tickなので、積の和もint64に十分収まる)
+  const size_t cnt = 2 * fitK_ + 1;
+  int64_t xs[2 * 8 + 1];
+  int64_t ys[2 * 8 + 1];
+  static_assert(BOUNDARY_FIT_K <= 8, "xs/ysの大きさ");
+  if (fitK_ > 8) {
+    return raw;
+  }
+  int64_t sx = 0, sy = 0, sxx = 0, sxy = 0;
+  for (size_t j = 0; j < cnt; j++) {
+    const Rep &r = at(bi - fitK_ + j);
+    xs[j] = (int64_t)r.n - (int64_t)b.n;
+    ys[j] = (int64_t)(r.ts64 - b.ts64);
+    sx += xs[j];
+    sy += ys[j];
+    sxx += xs[j] * xs[j];
+    sxy += xs[j] * ys[j];
+  }
+  const int64_t c = (int64_t)cnt;
+  const int64_t den = c * sxx - sx * sx;   // nは区間の中で増えていくので den > 0
+  const int64_t numC = sy * sxx - sx * sxy; // 切片(x=0での値) = numC / den
+  const int64_t numS = c * sxy - sx * sy;   // 傾き = numS / den
+  const int64_t lim = FIT_RESID_MAX_TICKS * den;
+  for (size_t j = 0; j < cnt; j++) {
+    if (absI64(ys[j] * den - numC - numS * xs[j]) > lim) {
+      stats_.fitFallback++;
+      return raw;
+    }
+  }
+  return raw + floorDiv(2 * numC * FIT_SCALE + den, 2 * den);
 }
 
 bool FreqWindower::nearest(int64_t realSec, int64_t offUs, size_t *outIndex) const {
@@ -123,13 +171,28 @@ bool FreqWindower::nearest(int64_t realSec, int64_t offUs, size_t *outIndex) con
   return found;
 }
 
-bool FreqWindower::prevInSeg(size_t bi) const {
-  if (bi == 0) {
-    return false;
+bool FreqWindower::sameSeg(const Rep &x, const Rep &y) {
+  return x.boot == y.boot && x.seg == y.seg && x.n < y.n;
+}
+
+void FreqWindower::segAround(size_t bi, bool *before, bool *arrived, bool *after) const {
+  // 区間の最初と最後の報告は抜き差しで時刻がずれやすいので、区切りにも当てはめにも使わない。当てはめに使う
+  // 前後k件の外側にもう1件ずつ同じ区間の報告を求めるのはそのため(k=0なら区切りの報告の前後1件ずつ)
+  const size_t k = fitK_ + 1;
+  *before = bi >= k;
+  for (size_t i = bi - (*before ? k : 0); *before && i < bi; i++) {
+    if (!sameSeg(at(i), at(i + 1))) {
+      *before = false;
+    }
   }
-  const Rep &a = at(bi - 1);
-  const Rep &b = at(bi);
-  return a.boot == b.boot && a.seg == b.seg && a.n < b.n;
+  *arrived = bi + k < count_;
+  *after = true;
+  const size_t last = std::min(bi + k, count_ - 1);
+  for (size_t i = bi; i < last; i++) {
+    if (!sameSeg(at(i), at(i + 1))) {
+      *after = false;
+    }
+  }
 }
 
 bool FreqWindower::spanOk(const Rep &a, size_t bi) const {
@@ -188,44 +251,54 @@ size_t FreqWindower::emit(int64_t monoToRealUs, int64_t realNowUs, EmitFn fn, vo
     size_t bi = 0;
     bool   found = nearest(n, off, &bi);
     bool   lastOfSeg = false;
+    bool   headOfSeg = false;
     if (found) {
-      if (bi + 1 >= count_) {
+      bool before, arrived, after;
+      segAround(bi, &before, &arrived, &after);
+      if (after && !arrived) {
         if (!timedOut) {
-          break; // 区切りの報告の次がまだ来ていない
+          break; // 区切りの報告の後ろの報告がまだ揃っていない
         }
         lastOfSeg = true;
       } else {
-        const Rep &b = at(bi);
-        const Rep &nxt = at(bi + 1);
-        lastOfSeg = nxt.boot != b.boot || nxt.seg != b.seg;
+        lastOfSeg = !after;
       }
+      headOfSeg = !before;
     }
 
     bool useAsBound = found;
     Rep  b = found ? at(bi) : Rep{};
+    // 当てはめない区切り(区間の最後として出さなかった秒)も次の秒の起点に残るので、tsそのものを持たせておく
+    // (待ちきれずに後ろの報告が届かなかっただけで同じ区間が続いていれば、次の秒はこの報告から数える)
+    int64_t bFit = found ? (int64_t)b.ts64 * FIT_SCALE : 0;
     if (!found) {
       stats_.noBoundary++;
     } else if (lastOfSeg) {
       stats_.tailDrop++;
-    } else if (!prevInSeg(bi)) {
+    } else if (headOfSeg) {
       stats_.segHead++;
       useAsBound = false; // 次の秒もこの報告からは数えない
-    } else if (havePrevBound_) {
-      uint32_t f;
-      if (!freqBetween(prevBound_, b, tickHz_, &f)) {
-        stats_.segBreak++;
-      } else if (!spanOk(prevBound_, bi)) {
-        // bがずれていれば次の秒も同じ判定で落ちる。ずれていなければ次の秒は出せる
-        stats_.badEdge++;
-      } else {
-        fn(n, f, ctx);
-        stats_.emitted++;
-        out++;
+    } else {
+      // 前後の報告が同じ区間にあることは上の2つで確かめてある
+      bFit = fitTsScaled(bi);
+      if (havePrevBound_) {
+        uint32_t f;
+        if (!freqBetween(prevBound_, prevBoundFit_, b, bFit, &f)) {
+          stats_.segBreak++;
+        } else if (!spanOk(prevBound_, bi)) {
+          // bがずれていれば次の秒も同じ判定で落ちる。ずれていなければ次の秒は出せる
+          stats_.badEdge++;
+        } else {
+          fn(n, f, ctx);
+          stats_.emitted++;
+          out++;
+        }
       }
     }
     havePrevBound_ = useAsBound;
     if (useAsBound) {
       prevBound_ = b;
+      prevBoundFit_ = bFit;
     }
     nextSec_ = n + 1;
     // もう区切りに使わない古い報告を捨てる

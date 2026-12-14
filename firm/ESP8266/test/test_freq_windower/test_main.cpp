@@ -272,9 +272,11 @@ void test_small_jitter_is_accepted(void) {
   expectAllNear(out, 600000, 30); // 両端±30tick = 最大約0.0024Hz
 }
 
-void test_waits_for_next_report(void) {
+// 区切りの報告の後ろに同じ区間の報告が BOUNDARY_FIT_K+1 件(当てはめに使う分と、それが区間の最後でないことを
+// 確かめる1件)届くまで、(または待ち時間切れまで)その秒は決めない。k=0(以前の方式)なら1件
+void waitsFor(uint32_t fitK) {
   auto reps = makeReports(60.0, 100.3, 10);
-  FreqWindower w;
+  FreqWindower w(fitK);
   std::vector<Out> out;
   size_t upto = 0;
   for (size_t i = 0; i < reps.size(); i++) {
@@ -283,11 +285,108 @@ void test_waits_for_next_report(void) {
   for (size_t i = 0; i <= upto; i++) {
     w.add(reps[i].seg, reps[i].n, reps[i].ts, (int64_t)llround(reps[i].arrival * US));
   }
-  w.emit(0, 105050000, collect, &out);
-  TEST_ASSERT_FALSE(has(out, 105));
-  w.add(reps[upto + 1].seg, reps[upto + 1].n, reps[upto + 1].ts, (int64_t)llround(reps[upto + 1].arrival * US));
-  w.emit(0, 105150000, collect, &out);
+  for (size_t j = 1; j <= fitK + 1; j++) {
+    w.emit(0, (int64_t)llround((reps[upto + j - 1].arrival + 0.001) * US), collect, &out);
+    TEST_ASSERT_FALSE(has(out, 105));
+    w.add(reps[upto + j].seg, reps[upto + j].n, reps[upto + j].ts, (int64_t)llround(reps[upto + j].arrival * US));
+  }
+  w.emit(0, (int64_t)llround((reps[upto + fitK + 1].arrival + 0.001) * US), collect, &out);
   TEST_ASSERT_TRUE(has(out, 105));
+}
+
+void test_waits_for_next_reports(void) {
+  waitsFor(FreqWindower::BOUNDARY_FIT_K);
+}
+
+void test_k0_waits_for_one_report(void) {
+  waitsFor(0);
+}
+
+size_t nearestTo(const std::vector<SimRep> &reps, double t) {
+  size_t k = 0;
+  for (size_t i = 0; i < reps.size(); i++) {
+    if (fabs(reps[i].edge - t) < fabs(reps[k].edge - t)) k = i;
+  }
+  return k;
+}
+
+uint32_t valueAt(const std::vector<Out> &out, int64_t t) {
+  for (auto &o : out) {
+    if (o.t == t) return o.f;
+  }
+  TEST_FAIL_MESSAGE("no value");
+  return 0;
+}
+
+void test_fit_thins_out_shifted_boundary(void) {
+  // 区切りの報告が30tick(20µs)ずれたとき、当てはめると誤差が約1/5になる
+  auto reps = makeReports(60.0, 100.3, 20, 123456, {}, 0.004, 0.002);
+  for (auto &r : reps) r.arrival = r.edge + 0.004; // 区切りに選ぶ報告を揺らさない
+  reps[nearestTo(reps, 110.0)].ts += 30;
+  FreqWindower w0(0), w2;
+  auto o0 = run(w0, reps, 121);
+  auto o2 = run(w2, reps, 121);
+  TEST_ASSERT_INT32_WITHIN(1, -12, (int32_t)valueAt(o0, 110) - 600000);
+  TEST_ASSERT_INT32_WITHIN(1, 12, (int32_t)valueAt(o0, 111) - 600000);
+  TEST_ASSERT_INT32_WITHIN(3, 0, (int32_t)valueAt(o2, 110) - 600000);
+  TEST_ASSERT_INT32_WITHIN(3, 0, (int32_t)valueAt(o2, 111) - 600000);
+  TEST_ASSERT_EQUAL_UINT32(0, w2.stats().fitFallback);
+}
+
+void test_far_shifted_neighbor_is_not_fitted(void) {
+  // 区切りの隣の報告がノイズのパルスで約9.5ms早い(50Hz地域で実測した形)。当てはめに入れると区切りが
+  // 引きずられるので、残差で見つけて当てはめをやめる(wFitX)。外れた値は出さない
+  for (double freq : {50.0, 60.0}) {
+    for (int side : {-1, 1, 2}) {
+      auto reps = makeReports(freq, 100.3, 20);
+      reps[nearestTo(reps, 110.0) + side].ts -= 14250;
+      FreqWindower w;
+      auto out = run(w, reps, 121);
+      TEST_ASSERT_TRUE(w.stats().fitFallback > 0);
+      expectAllNear(out, (uint32_t)(freq * 10000), 3);
+    }
+  }
+}
+
+void test_shifted_first_and_last_reports_are_not_fitted(void) {
+  // 抜き差しで区間の最初の報告が+4000tick、最後の報告が+200tickずれた。区切りにも当てはめにも使わない
+  auto reps = makeReports(60.0, 100.3, 20, 123456, {{110.01, 114.0}});
+  size_t last = 0, first = 0;
+  for (size_t i = 0; i < reps.size(); i++) {
+    if (reps[i].edge < 110.01) last = i;
+  }
+  first = last + 1;
+  reps[last].ts += 200;
+  reps[first].ts += 4000;
+  FreqWindower w;
+  auto out = run(w, reps, 121);
+  expectAllNear(out, 600000, 3);
+  TEST_ASSERT_TRUE(has(out, 109));
+  TEST_ASSERT_TRUE(has(out, 117));
+}
+
+void test_reports_resuming_after_wait_timeout_give_no_bad_value(void) {
+  // 区切りの報告の後ろの報告が待ち時間(2秒)を過ぎても渡されず、区間の最後として扱った後に、同じ区間の
+  // 報告がまとめて渡される。次の秒はその報告から数えるが、外れた値を出さない
+  for (uint32_t k : {0u, FreqWindower::BOUNDARY_FIT_K}) {
+    auto reps = makeReports(60.0, 100.3, 30);
+    FreqWindower w(k);
+    std::vector<Out> out;
+    size_t i = 0;
+    for (long sec = 101; sec < 135; sec++) {
+      double now = sec + 0.02;
+      if (!(110.1 <= now && now < 112.5)) { // この間は報告が渡されず、emit()だけ呼ばれる
+        while (i < reps.size() && reps[i].arrival <= now) {
+          w.add(reps[i].seg, reps[i].n, reps[i].ts, (int64_t)llround(reps[i].arrival * US));
+          i++;
+        }
+      }
+      w.emit(0, (int64_t)llround(now * US), collect, &out);
+    }
+    TEST_ASSERT_TRUE(w.stats().tailDrop > 0);
+    TEST_ASSERT_TRUE(out.size() > 20);
+    expectAllNear(out, 600000, 3);
+  }
 }
 
 // NTP同期前は仮の秒(単調な時計の秒)で出し、同期したらrebase()して実時刻で続ける。
@@ -348,7 +447,12 @@ int main(int argc, char **argv) {
   RUN_TEST(test_extra_cycle_between_boundaries_is_not_used);
   RUN_TEST(test_last_report_before_gap_is_not_used);
   RUN_TEST(test_small_jitter_is_accepted);
-  RUN_TEST(test_waits_for_next_report);
+  RUN_TEST(test_waits_for_next_reports);
+  RUN_TEST(test_k0_waits_for_one_report);
+  RUN_TEST(test_fit_thins_out_shifted_boundary);
+  RUN_TEST(test_far_shifted_neighbor_is_not_fitted);
+  RUN_TEST(test_shifted_first_and_last_reports_are_not_fitted);
+  RUN_TEST(test_reports_resuming_after_wait_timeout_give_no_bad_value);
   RUN_TEST(test_presync_rebase_is_continuous);
   return UNITY_END();
 }

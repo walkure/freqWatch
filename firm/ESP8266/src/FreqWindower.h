@@ -12,7 +12,13 @@
 //   「届いた時刻 − ts/tick」を求め、直近OFFSET_WINDOW件の最小値(受信の遅れが一番小さかった報告)に合わせる。
 //   報告の推定時刻 = ts/tick + その最小値。推定時刻は届いた時点で決め、後から直さない。
 // - 各秒Nについて、推定時刻がNに一番近い報告(±0.5秒以内)を区切りにし、前の秒の区切りからの値をt=Nにする。
-// - 周波数は整数だけで計算する: f×10000 = round(Δn × tick × 10000 ÷ Δts)。割り算は1回。
+// - 区切りの時刻は、区切りの報告のtsそのものではなく、その前後BOUNDARY_FIT_K件(同じ区間)の報告の(n, ts)に
+//   最小二乗で直線を当てはめ、区切りのnでの値を使う(区切りの当てはめ)。区切りの報告1件のエッジが波形の乱れで
+//   ずれても、その分が薄まる。どれかの報告の直線からの残差がFIT_RESID_MAX_TICKSを超えたら当てはめをやめ、
+//   tsをそのまま使う(wFitX)。区切りの報告の後ろに同じ区間の報告がk+1件届くまでその秒は決めない。
+//   区間の最初と最後のk+1件は区切りにも当てはめにも使わない(../CH32V003/BRINGUP_LOG.md 7.16節)。
+// - 周波数は整数だけで計算する: f×10000 = round(Δn × tick × 10000 × FIT_SCALE ÷ Δts')。Δts'は当てはめた
+//   区切りの時刻(ts×FIT_SCALEの整数)の差。割り算は1回。
 // - 出さない秒: 区切りが無い、2つの区切りの区間(seg)が違う、区切りの報告が区間の最初(次の秒も出さない)・最後、
 //   区切りから区切りまでの長さが、周りの報告の間隔から求めた1周期の長さ(中央値)×周期数と合わない(wEdge。
 //   区切りのパルスがずれた、間でパルスを数え損ねた)。
@@ -29,6 +35,7 @@ struct FreqWindowStats {
   uint32_t badEdge;     // 区切りから区切りまでの長さが周期数と合わなかった(パルスがずれた・数え損ねた)ので出さなかった秒
   uint32_t segHead;     // 区切りの報告が区間の最初で、ずれていないか確かめられなかったので出さなかった秒
   uint32_t offsetReset; // 時刻の対応づけをやり直した回数
+  uint32_t fitFallback; // 当てはめの残差が大きく、区切りの報告のtsをそのまま使った区切りの数(wFitX)
   uint32_t trimmed;     // 溜めきれずに捨てた報告(emit()が長く呼ばれなかった)
 };
 
@@ -44,11 +51,15 @@ public:
   static constexpr int64_t  EDGE_JUMP_MAX_TICKS = 1000;  // 区切り間の長さと周期数×1周期の差の上限(667µs)。根拠はwindower.pyと同じ
   static constexpr size_t   SPAN_MAX_INTERVALS = 64;     // 1周期の中央値に使う報告の間隔の数の上限(windower.pyと同じ)
   static constexpr int64_t  PERIOD_SCALE = 64;           // 中央値は1周期×PERIOD_SCALEの整数で持つ(windower.pyと同じ)
+  static constexpr uint32_t BOUNDARY_FIT_K = 2;          // 区切りの当てはめに使う前後の報告数。根拠はwindower.pyと同じ
+  static constexpr int64_t  FIT_SCALE = 64;              // 当てはめた区切りの時刻は ts×FIT_SCALE の整数で持つ(windower.pyと同じ)
+  static constexpr int64_t  FIT_RESID_MAX_TICKS = 300;   // 当てはめた直線からの残差の上限。根拠はwindower.pyと同じ
   static constexpr size_t   MAX_REPORTS = 80;           // 溜めておく報告(約8秒。UARTの受信バッファ2048バイト≒6秒より長く)
 
   typedef void (*EmitFn)(int64_t t, uint32_t freqX10000, void *ctx);
 
-  FreqWindower();
+  // boundaryFitK: 区切りの当てはめに使う前後の報告数(0なら区切りの報告のtsをそのまま使う、以前の方式。テスト用)
+  explicit FreqWindower(uint32_t boundaryFitK = BOUNDARY_FIT_K);
 
   // CH32V003が再起動した(BOOT行)。tsの連続性と対応づけを捨てる。tickHzが0なら今の値のまま
   void onBoot(uint32_t tickHz);
@@ -82,11 +93,19 @@ private:
   void popFront();
   int64_t tsToUs(uint64_t ts64) const;
   bool nearest(int64_t realSec, int64_t offUs, size_t *outIndex) const;
-  // 区切りの報告の前に同じ区間の報告があるか(無ければ区間の最初の報告で、ずれを確かめられない)
-  bool prevInSeg(size_t bi) const;
+  // xの次のyが同じ起動・同じ区間で、xより後の報告か
+  static bool sameSeg(const Rep &x, const Rep &y);
+  // 区切りの報告at(bi)の前に同じ区間の報告がk+1件あるか(*before)、後ろのk+1件がもう届いたか(*arrived)、
+  // 届いている後ろの報告(最大k+1件)が同じ区間か(*after)。windower.pyの_seg_around()と同じ
+  void segAround(size_t bi, bool *before, bool *arrived, bool *after) const;
+  // 区切りの報告at(bi)の前後k件に直線を当てはめた、区切りのnでのts×FIT_SCALE。残差が大きければtsそのもの
+  int64_t fitTsScaled(size_t bi);
   // 前の区切りaから区切りat(bi)までの長さが周期数と合っているか。aとat(bi)は同じ区間、at(bi+1)もある前提
   bool spanOk(const Rep &a, size_t bi) const;
-  static bool freqBetween(const Rep &a, const Rep &b, uint32_t tickHz, uint32_t *out);
+  // aからbまでの周波数。aFit/bFitは当てはめた区切りの時刻(ts×FIT_SCALE)
+  bool freqBetween(const Rep &a, int64_t aFit, const Rep &b, int64_t bFit, uint32_t *out) const;
+
+  uint32_t fitK_;
 
   uint32_t tickHz_;
   uint32_t boot_;
@@ -106,6 +125,7 @@ private:
   int64_t nextSec_;
   bool    havePrevBound_;
   Rep     prevBound_;
+  int64_t prevBoundFit_; // prevBound_の当てはめた時刻(ts×FIT_SCALE)
 
   FreqWindowStats stats_;
 };
