@@ -5,10 +5,15 @@
   報告の推定時刻 = ts/tick + その最小値。推定時刻は届いた時点で決め、後から計算し直さない。
 - 実時刻の各秒 N について、推定時刻が N に一番近い報告(±0.5秒以内)を区切りにする。
   前の秒の区切りから今回の区切りまでを t=N の値にする。同じ区間(seg)でなければ値は出さない。
-- 区切りにする報告のあとに同じ区間の報告がもう1件届くまで、その秒は決めない。来ないまま区間が終わった
+- 区切りの時刻は、区切りの報告の ts そのものではなく、その前後 BOUNDARY_FIT_K 件(同じ区間)の報告の (n, ts) に
+  最小二乗で直線を当てはめ、区切りの n での値を使う(区切りの当てはめ)。区切りの報告1件のエッジが波形の乱れで
+  ずれても、その分が 1/(2k+1) 前後に薄まる。2026-12-10の60Hzの1日分で、2枚の基板の差の標準偏差が k=0 の0.00025Hzから
+  k=2 で0.00018Hz、0.001Hz以上外れた秒が420から16になった。1秒の窓の両端が ±k×約0.1秒なだらかになるだけで、
+  10秒平均は変わらない(../BRINGUP_LOG.md 7.16節)。boundary_fit_k=0 なら区切りの報告の ts をそのまま使う(以前の方式)。
+- 区切りにする報告のあとに同じ区間の報告がもう k+1 件届くまで、その秒は決めない。来ないまま区間が終わった
   (信号断)なら、その秒は出さない。ACを抜く瞬間は波形が崩れて最後のパルスの時刻がずれ、その報告を区切りにした
   秒が+0.008Hz外れたため(2026-11-25、PC側の実機で抜き差しして確認)。
-- 区間の最初の報告は区切りに使わない。ACを抜き差しすると、信号が戻った最初のパルスの時刻が2.8〜11.6msずれ、
+- 区間の最初の報告(当てはめを使うときは最初の k+1 件)は区切りに使わない。区間の最初と最後の報告は当てはめにも使わない。ACを抜き差しすると、信号が戻った最初のパルスの時刻が2.8〜11.6msずれ、
   対策前は断の直後の秒が-0.163Hz外れた(2026-11-25)。前の報告が無いので、ずれているかを確かめられない。
 - 前の秒の区切り a から今回の区切り b までの実際の長さ(ts_b − ts_a)を、その前後の報告の間隔から求めた
   1周期の長さ(中央値)× 周期数(n_b − n_a)と比べ、差が EDGE_JUMP_MAX_TICKS を超えたらその秒は出さない
@@ -22,7 +27,8 @@
   周波数がほとんど変わらないので、上の wEdge(1秒全体を見るので周波数の自然な変化が数百tick入る)より細かいずれを
   見分けられる。drop_shifted_boundary=False(既定)なら数えるだけで値は出す。True なら、ずれた区切りを端に持つ
   秒(その秒と次の秒)は出さない。
-- 周波数は整数だけで計算する: f×10000 = round(Δn × tick × 10000 ÷ Δts)
+- 周波数は整数だけで計算する: f×10000 = round(Δn × tick × 10000 ÷ Δts)。当てはめた区切りの時刻は
+  ts×FIT_SCALE の整数に丸めて持ち、Δts もその単位で割る(ESP8266と同じ整数計算にするため)。
 - NTP同期前は add() だけを呼んで溜めておき、同期してから emit() を呼べば、溜めた分も同じ規則で区切られる。
 """
 
@@ -62,6 +68,16 @@ MAX_REPORTS = 40000           # 溜めておく報告の上限(1秒10件で約1�
 # ふだんの差は0・2・4・6tick。2026-12-06〜07の60Hzでの約17時間(2枚、各約63万報告)では、99.99%が30tick以下、
 # 32tick超はPC817基板34回・ESP8266基板16回だった(../BRINGUP_LOG.md 7.9節)
 BOUNDARY_DEV_MAX_TICKS = 32
+# 区切りの当てはめに使う、区切りの報告の前後それぞれの報告数(60Hzで約0.1秒ごと)。2なら前後0.2秒の5件。
+# 1(±0.1秒)では0.001Hz以上外れた秒が49、3では8、5では4で、2から先は減り方が小さい(../BRINGUP_LOG.md 7.16節)
+BOUNDARY_FIT_K = 2
+# 当てはめた区切りの時刻を持つ単位(1tick÷FIT_SCALE)
+FIT_SCALE = 64
+# 当てはめた直線からの残差の上限。どれか1件でも超えたら、その区切りは当てはめをやめて区切りの報告の ts をそのまま使う
+# (k=0 と同じ。区切りの報告そのものがずれていれば wEdge で落ちる)。ふだんの残差は60Hzで p99.99 が170〜205tick、
+# 50Hz(2026-11、コンデンサ降圧)で p99 が97tick。ノイズのパルスでずれた報告(9.4〜10ms早い)は3000tickを超える。
+# この判定が無いと、2026-11の50Hzの4.9日の記録で0.015Hz以上外れた秒が30→954、最大0.50Hzになった(../BRINGUP_LOG.md 7.16節)
+FIT_RESID_MAX_TICKS = 300
 
 
 @dataclass(frozen=True)
@@ -84,13 +100,16 @@ class WindowStats:
     bound_shift: int = 0   # 前後の報告と比べてずれていた区切りの報告の数(wBnd)
     bound_shift_sec: int = 0  # 端の区切りがずれていた秒(drop_shifted_boundary=Trueなら出さなかった秒、Falseなら出した秒)
     offset_reset: int = 0  # 対応づけをやり直した回数
+    fit_fallback: int = 0  # 当てはめの残差が大きく、区切りの報告の ts をそのまま使った区切りの数(wFitX)
     trimmed: int = 0       # 上限を超えて捨てた報告
 
 
 class SecondWindower:
     def __init__(self, tick_hz: int = TICK_HZ_DEFAULT, drop_shifted_boundary: bool = False,
-                 boundary_dev_max_ticks: int = BOUNDARY_DEV_MAX_TICKS) -> None:
+                 boundary_dev_max_ticks: int = BOUNDARY_DEV_MAX_TICKS,
+                 boundary_fit_k: int = BOUNDARY_FIT_K) -> None:
         self.tick_hz = tick_hz
+        self.boundary_fit_k = boundary_fit_k
         self.drop_shifted_boundary = drop_shifted_boundary
         self.boundary_dev_max_ticks = boundary_dev_max_ticks
         self.boot = 0
@@ -100,6 +119,7 @@ class SecondWindower:
         self._reps: Deque[_Rep] = collections.deque()
         self.next_sec: Optional[int] = None
         self._prev_bound: Optional[_Rep] = None
+        self._prev_bound_fit = 0  # _prev_bound の当てはめた時刻(ts×FIT_SCALE)
         self._prev_bound_shifted = False
         self.stats = WindowStats()
 
@@ -148,6 +168,64 @@ class SecondWindower:
         dts = b.ts64 - a.ts64
         return (dn * self.tick_hz * 10000 + dts // 2) // dts
 
+    def fit_ts_scaled(self, bi: int) -> Tuple[int, bool]:
+        """区切りの報告 self._reps[bi] の前後 k 件に (n, ts) の直線を最小二乗で当てはめ、b の n での ts を
+        ts×FIT_SCALE の整数(四捨五入)で返す。2つ目は当てはめを使ったか。どれかの報告の直線からの残差が
+        FIT_RESID_MAX_TICKS を超えたら、b の ts そのもの(k=0 と同じ)を返し、False にする。
+        前後 k 件が同じ区間にある前提で呼ぶ。整数だけで計算する(ESP8266と同じ計算にするため)"""
+        b = self._reps[bi]
+        k = self.boundary_fit_k
+        raw = b.ts64 * FIT_SCALE
+        if k == 0:
+            return raw, True
+        cnt = 2 * k + 1
+        xs = []
+        ys = []
+        for i in range(bi - k, bi + k + 1):
+            r = self._reps[i]
+            xs.append(r.n - b.n)
+            ys.append(r.ts64 - b.ts64)
+        sx = sum(xs)
+        sy = sum(ys)
+        sxx = sum(x * x for x in xs)
+        sxy = sum(x * y for x, y in zip(xs, ys))
+        den = cnt * sxx - sx * sx  # n は区間の中で増えていくので den > 0
+        num_c = sy * sxx - sx * sxy  # 切片(x=0 での値) = num_c / den
+        num_s = cnt * sxy - sx * sy  # 傾き = num_s / den
+        lim = FIT_RESID_MAX_TICKS * den
+        for x, y in zip(xs, ys):
+            if abs(y * den - num_c - num_s * x) > lim:
+                self.stats.fit_fallback += 1
+                return raw, False
+        return raw + (2 * num_c * FIT_SCALE + den) // (2 * den), True
+
+    def freq_x10000_fit(self, a: _Rep, a_fit: int, b: _Rep, b_fit: int) -> Optional[int]:
+        """当てはめた区切りの時刻(ts×FIT_SCALE)から求めた、aからbまでの周波数"""
+        if self.boundary_fit_k == 0:
+            return self.freq_x10000(a, b)
+        if a.boot != b.boot or a.seg != b.seg or b.n <= a.n or b_fit <= a_fit:
+            return None
+        dn = b.n - a.n
+        dts = b_fit - a_fit
+        return (dn * self.tick_hz * 10000 * FIT_SCALE + dts // 2) // dts
+
+    def _seg_around(self, bi: int) -> Tuple[bool, bool, bool]:
+        """(前に同じ区間の報告が k+1 件あるか、後ろの k+1 件がもう届いたか、後ろの k+1 件が同じ区間か)。
+        区間の最初と最後の報告は抜き差しで時刻がずれやすいので、区切りにも当てはめにも使わない。当てはめに使う
+        前後 k 件の外側にもう1件ずつ同じ区間の報告を求めるのはそのため(k=0 なら区切りの報告の前後1件ずつ)。
+        2026-11の60Hzの抜き差しの記録で、区間の最初の報告(2.5msずれていた)を当てはめに入れた秒が0.03Hz外れた"""
+        k = self.boundary_fit_k + 1
+        before = bi - k >= 0 and all(self._same_seg(self._reps[i], self._reps[i + 1]) for i in range(bi - k, bi))
+        arrived = bi + k < len(self._reps)
+        after = all(self._same_seg(self._reps[i], self._reps[i + 1])
+                    for i in range(bi, min(bi + k, len(self._reps) - 1)))
+        return before, arrived, after
+
+    @staticmethod
+    def _same_seg(x: _Rep, y: _Rep) -> bool:
+        """y が x と同じ起動・同じ区間で、x より後の報告か"""
+        return x.boot == y.boot and x.seg == y.seg and x.n < y.n
+
     def _nearest(self, real_sec: int, off: float) -> Optional[int]:
         """推定時刻が real_sec に一番近い報告の、self._reps の中の位置"""
         best = None
@@ -159,13 +237,6 @@ class SecondWindower:
             if abs(d) <= best_d:
                 best, best_d = i, abs(d)
         return best
-
-    def _prev_in_seg(self, bi: int) -> bool:
-        """self._reps[bi] の前に同じ区間の報告があるか(無ければ区間の最初の報告)"""
-        if bi == 0:
-            return False
-        a, b = self._reps[bi - 1], self._reps[bi]
-        return a.boot == b.boot and a.seg == b.seg and a.n < b.n
 
     def _span_ok(self, a: _Rep, bi: int) -> bool:
         """前の区切り a から区切り self._reps[bi] までの長さが、周期数と合っているか(区切りのずれ判定)。
@@ -220,20 +291,23 @@ class SecondWindower:
             bi = self._nearest(n, off)
             b = self._reps[bi] if bi is not None else None
             last_of_seg = False
+            head_of_seg = False
             if b is not None:
-                nxt = self._reps[bi + 1] if bi + 1 < len(self._reps) else None
-                if nxt is None:
+                before, arrived, after = self._seg_around(bi)
+                if after and not arrived:
                     if not timed_out:
-                        break  # 区切りの報告の次がまだ来ていない
+                        break  # 区切りの報告の後ろの報告がまだ揃っていない
                     last_of_seg = True
                 else:
-                    last_of_seg = nxt.boot != b.boot or nxt.seg != b.seg
+                    last_of_seg = not after
+                head_of_seg = not before
             shifted = False
+            b_fit = 0
             if b is None:
                 self.stats.no_boundary += 1
             elif last_of_seg:
                 self.stats.tail_drop += 1
-            elif not self._prev_in_seg(bi):
+            elif head_of_seg:
                 self.stats.seg_head += 1
                 b = None  # 次の秒もこの報告からは数えない
             else:
@@ -241,8 +315,9 @@ class SecondWindower:
                 shifted = self._boundary_shifted(bi)
                 if shifted:
                     self.stats.bound_shift += 1
+                b_fit, _ = self.fit_ts_scaled(bi)
                 if self._prev_bound is not None:
-                    f = self.freq_x10000(self._prev_bound, b)
+                    f = self.freq_x10000_fit(self._prev_bound, self._prev_bound_fit, b, b_fit)
                     if f is None:
                         self.stats.seg_break += 1
                     elif not self._span_ok(self._prev_bound, bi):
@@ -257,6 +332,7 @@ class SecondWindower:
                         out.append((n, f))
                         self.stats.emitted += 1
             self._prev_bound = b
+            self._prev_bound_fit = b_fit
             self._prev_bound_shifted = shifted
             self.next_sec = n + 1
             # もう区切りに使わない古い報告を捨てる

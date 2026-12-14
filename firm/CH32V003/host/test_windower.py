@@ -308,19 +308,148 @@ class WindowerTest(unittest.TestCase):
                 self.assertGreaterEqual(len(out), 27, chirp)
 
     def test_waits_for_next_report_before_deciding(self):
-        # 区切りの報告が最後に届いた報告なら、次の報告が来るまで(または待ち時間切れまで)その秒は決めない
+        # 区切りの報告の後ろに同じ区間の報告が BOUNDARY_FIT_K+1 件(当てはめに使う分と、それが区間の最後で
+        # ないことを確かめる1件)届くまで、(または待ち時間切れまで)その秒は決めない
         reps = make_reports(dur=10)
         w = SecondWindower()
-        upto = max(i for i, (_, _, t) in enumerate(reps) if t < 105.01)
-        for arr, r, _ in reps[:upto + 1]:
+        k = w.boundary_fit_k + 1
+        bnd = min(range(len(reps)), key=lambda i: abs(reps[i][2] - 105.0))
+        for arr, r, _ in reps[:bnd + 1]:
             w.add(r, arr)
-        got = dict(w.emit(0.0, 105.05))
-        self.assertNotIn(105, got)
-        arr, r, _ = reps[upto + 1]
-        w.add(r, arr)
-        got = dict(w.emit(0.0, 105.15))
+        for j in range(1, k + 1):
+            got = dict(w.emit(0.0, reps[bnd + j - 1][0] + 0.001))
+            self.assertNotIn(105, got, j)
+            arr, r, _ = reps[bnd + j]
+            w.add(r, arr)
+        got = dict(w.emit(0.0, reps[bnd + k][0] + 0.001))
         self.assertEqual(got.get(105), 600000)
 
+    def test_k0_waits_for_one_report(self):
+        # boundary_fit_k=0(以前の方式)でも、区切りの報告の次の1件は待つ
+        reps = make_reports(dur=10)
+        w = SecondWindower(boundary_fit_k=0)
+        bnd = min(range(len(reps)), key=lambda i: abs(reps[i][2] - 105.0))
+        for arr, r, _ in reps[:bnd + 1]:
+            w.add(r, arr)
+        self.assertNotIn(105, dict(w.emit(0.0, reps[bnd][0] + 0.001)))
+        arr, r, _ = reps[bnd + 1]
+        w.add(r, arr)
+        self.assertEqual(dict(w.emit(0.0, arr + 0.001)).get(105), 600000)
+
+    def test_fit_thins_out_shifted_boundary(self):
+        # 区切りの報告が30tick(20µs、wBndでは数えない大きさ)ずれたとき、当てはめると誤差が約1/5になる
+        reps = make_reports(dur=20)
+        self._shift_report_near(reps, 110.0, 30)
+        e0 = dict(run(SecondWindower(boundary_fit_k=0), reps, end=121))
+        e2 = dict(run(SecondWindower(boundary_fit_k=2), reps, end=121))
+        d0 = e0[110] - 600000
+        d2 = e2[110] - 600000
+        self.assertEqual(d0, -12)  # 区切りが遅れて1秒が長くなる。60Hz×30tick÷1.5MHz = 0.0012Hz
+        self.assertLessEqual(abs(d2), 3)
+        self.assertEqual(e0[111] - 600000, 12)  # 次の秒は逆向き
+        self.assertLessEqual(abs(e2[111] - 600000), 3)
+
+    def test_fit_random_edge_jitter_is_reduced(self):
+        # どの報告にも独立なずれ(±20tick)があるとき、当てはめで1秒の値の誤差が小さくなる
+        rnd = random.Random(7)
+        reps = [(a, Report(r.seg, r.n, (r.ts + rnd.randint(-20, 20)) & 0xFFFFFFFF), t)
+                for a, r, t in make_reports(dur=120)]
+        def rms(k):
+            out = run(SecondWindower(boundary_fit_k=k), reps, end=221)
+            return math.sqrt(sum((fx - 600000) ** 2 for _, fx in out) / len(out))
+        self.assertLess(rms(2), rms(0) * 0.6)
+
+    def test_fit_follows_frequency_change(self):
+        # 周波数が一定の速さで変わるとき、当てはめても1秒の値は以前の方式とほぼ同じ(遅れも偏りも出ない)
+        for chirp in (0.02, -0.02):
+            reps = make_reports(dur=30, chirp=chirp)
+            e0 = dict(run(SecondWindower(boundary_fit_k=0), reps, end=131))
+            e2 = dict(run(SecondWindower(boundary_fit_k=2), reps, end=131))
+            common = set(e0) & set(e2)
+            self.assertGreaterEqual(len(common), 25, chirp)
+            for sec in common:
+                self.assertLessEqual(abs(e2[sec] - e0[sec]), 1, (chirp, sec))
+
+    def test_fit_with_skipped_report(self):
+        # 報告が1件抜けて(rovr)n の間隔がそろっていなくても、当てはめた値はずれない
+        reps = make_reports(dur=20)
+        k = min(range(len(reps)), key=lambda i: abs(reps[i][2] - 110.0))
+        del reps[k + 1]
+        out = run(SecondWindower(), reps, end=121)
+        self.assertGreaterEqual(len(out), 17)
+        for sec, fx in out:
+            self.assertEqual(fx, 600000, sec)
+
+    def test_far_shifted_neighbor_is_not_fitted(self):
+        # 区切りの隣の報告が、ノイズのパルスで約9.5ms早くなった(2026-11の50Hzの記録で実際にあった)。
+        # 当てはめに入れると1秒の値が大きく外れるので、その区切りは当てはめをやめて区切りの報告の ts を使う
+        for freq, every in ((50.0, 5), (60.0, 6)):
+            for side in (-1, 1, 2):
+                reps = make_reports(freq=freq, every=every, dur=20)
+                bnd = min(range(len(reps)), key=lambda i: abs(reps[i][2] - 110.0))
+                arr, r, t = reps[bnd + side]
+                reps[bnd + side] = (arr, Report(r.seg, r.n, (r.ts - 14250) & 0xFFFFFFFF), t)
+                w = SecondWindower()
+                out = dict(run(w, reps, end=121))
+                self.assertGreaterEqual(w.stats.fit_fallback, 1, (freq, side))
+                self.assertIn(110, out, (freq, side))
+                self.assertIn(111, out, (freq, side))
+                for sec, fx in out.items():
+                    self.assertEqual(fx, round(freq * 10000), (freq, side, sec))
+
+    def test_run_of_far_shifted_reports_gives_no_bad_value(self):
+        # ずれた報告が区切りを含めて3つ続いても、外れた値は出さない(当てはめをやめ、区切りのずれは wEdge で落とす)
+        for start in (-2, -1, 0):
+            reps = make_reports(freq=50.0, every=5, dur=20)
+            bnd = min(range(len(reps)), key=lambda i: abs(reps[i][2] - 110.0))
+            for j in range(bnd + start, bnd + start + 3):
+                arr, r, t = reps[j]
+                reps[j] = (arr, Report(r.seg, r.n, (r.ts - 14250) & 0xFFFFFFFF), t)
+            w = SecondWindower()
+            out = dict(run(w, reps, end=121))
+            self.assertGreaterEqual(len(out), 16, start)
+            for sec, fx in out.items():
+                self.assertEqual(fx, 500000, (start, sec))
+
+    def test_shifted_first_and_last_reports_are_not_fitted(self):
+        # ACの抜き差しで、区間の最初の報告が数ms、最後の報告が百µs程度ずれる。どちらも当てはめに入れない
+        for gap in ((109.79, 111.0), (110.0 + 0.25, 112.0)):
+            reps = make_reports(dur=20, gaps=[gap])
+            for i in range(1, len(reps)):
+                a0, r0, t0 = reps[i - 1]
+                a, r, t = reps[i]
+                if r.seg != r0.seg:  # i が区間の最初、i-1 が区間の最後
+                    reps[i] = (a, Report(r.seg, r.n, (r.ts + 4000) & 0xFFFFFFFF), t)
+                    reps[i - 1] = (a0, Report(r0.seg, r0.n, (r0.ts + 200) & 0xFFFFFFFF), t0)
+            w = SecondWindower()
+            out = dict(run(w, reps, end=121))
+            self.assertGreaterEqual(len(out), 14, gap)
+            for sec, fx in out.items():
+                self.assertEqual(fx, 600000, (gap, sec))
+
+    def test_boundary_near_segment_edges_is_not_used(self):
+        # 区切りの報告の前後 k 件が同じ区間に揃わなければ、その報告は区切りに使わない。
+        # 以前の方式(k=0)より、区間の端で出さない秒が1つ増える
+        def outs(gap):
+            reps = make_reports(dur=20, gaps=[gap])
+            res = {}
+            for k in (0, 2):
+                w = SecondWindower(boundary_fit_k=k)
+                res[k] = (dict(run(w, reps, end=121)), w.stats)
+                for sec, fx in res[k][0].items():
+                    self.assertEqual(fx, 600000, (gap, k, sec))
+            return res
+        # 区間の終わり: 秒110の区切りの報告の後ろに1件しか無い
+        r = outs((110.15, 112.0))
+        self.assertIn(110, r[0][0])
+        self.assertNotIn(110, r[2][0])
+        self.assertEqual(r[2][1].tail_drop, 1)
+        # 区間の始まり: 秒110の区切りの報告の前に1件しか無い
+        r = outs((108.0, 109.85))
+        self.assertIn(111, r[0][0])
+        self.assertNotIn(111, r[2][0])
+        self.assertIn(112, r[2][0])
+        self.assertGreater(r[2][1].seg_head, r[0][1].seg_head)
 
 if __name__ == "__main__":
     unittest.main()

@@ -409,9 +409,10 @@ class Sender:
                 # wTail=区切りの報告が信号断の直前だったので出さなかった秒、wOffR=時刻の対応づけをやり直した回数
                 # wEdge=区切りから区切りまでの長さが周期数と合わなかった秒、wHead=区切りの報告が区間の最初で確かめられなかった秒
                 # wBnd=前後の報告と比べてずれていた区切り、wBndS=端の区切りがずれていた秒(--drop-shifted-boundaryなら出さなかった秒)
-                detail = "reports=%d wOut=%d wNoB=%d wSeg=%d wTail=%d wEdge=%d wHead=%d wOffR=%d wBnd=%d wBndS=%d" % (
+                # wFitX=当てはめの残差が大きく、区切りの報告の時刻をそのまま使った区切り
+                detail = "reports=%d wOut=%d wNoB=%d wSeg=%d wTail=%d wEdge=%d wHead=%d wOffR=%d wBnd=%d wBndS=%d wFitX=%d" % (
                     st.reports, ws.emitted, ws.no_boundary, ws.seg_break, ws.tail_drop, ws.bad_edge, ws.seg_head,
-                    ws.offset_reset, ws.bound_shift, ws.bound_shift_sec)
+                    ws.offset_reset, ws.bound_shift, ws.bound_shift_sec, ws.fit_fallback)
             else:
                 detail = "frames=%d fEmpty=%d fBack=%d fPend=%d fDrop=%d fStuck=%d" % (
                     st.frames, ss.empty_sec, ss.backfilled, ss.pending_used, ss.dropped, ss.stuck_dropped)
