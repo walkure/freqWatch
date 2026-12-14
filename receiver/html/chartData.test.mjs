@@ -1,4 +1,4 @@
-// Run with: node --test html/chartData.test.mjs
+// Run with: node --test html/chartData.test.mjs html/index.test.mjs
 // No dependencies beyond Node's built-in test runner (Node 18+).
 import test from 'node:test';
 import assert from 'node:assert/strict';

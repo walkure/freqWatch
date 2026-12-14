@@ -125,8 +125,11 @@ function setupChart(){
 // keeps timestamps unique). WebSocket readings arriving while the fetch is
 // in flight are fine either way: they go into the same array and the merge
 // skips their timestamps.
+//
+// A 404 means the receiver has no data for that place yet (e.g. its sensor
+// is not running); that is not an error, the place just stays hidden until
+// its first reading arrives over the WebSocket.
 function loadDump(target, reset){
-    const textErrorMsg = document.getElementById('errors-placeholder');
     const freqChart = window.freqChartData.chart;
     const chartConfig = window.freqChartData.config;
 
@@ -143,6 +146,9 @@ function loadDump(target, reset){
         const dumpUri = target + 'dump?place=' + place;
 
         fetch(dumpUri).then(response => {
+            if (response.status === 404) {
+                return []; // no data for this place yet
+            }
             if (!response.ok) {
                 throw new Error('Network response was not OK');
             }
@@ -162,24 +168,37 @@ function loadDump(target, reset){
                 console.log("filled " + added + " points from dump place:" + place);
             }
 
-            dataset.hidden = false;
+            setDumpError(place, undefined);
+            dataset.hidden = data.length === 0;
             freqChart.update('quiet');
         }).catch(reason => {
             console.log("Fetch error place:"+place+" "+reason);
             if (dataset.data !== data){
                 return; // superseded by a later "re-init chart"
             }
-            if (reset){
-                dataset.data = [];
-                dataset.hidden = true;
-                freqChart.update('quiet');
-            }
-            // On a reconnect keep what is shown; the gap just stays.
-            textErrorMsg.textContent = reason + " place:"+place;
+            // Keep what is shown (live readings that arrived meanwhile, or
+            // on a reconnect everything before the gap); the gap just stays.
+            dataset.hidden = data.length === 0;
+            freqChart.update('quiet');
+            setDumpError(place, reason + " place:" + place);
         })
     };
 
     chartConfig.data.datasets.forEach(it => dataLoader(it.place_id));
+}
+
+// Per-place /dump load errors, shown together in errors-placeholder. A place's
+// error stays until a later load of that place succeeds.
+const dumpErrors = {};
+function setDumpError(place, message){
+    if (message === undefined){
+        delete dumpErrors[place];
+    } else {
+        dumpErrors[place] = message;
+    }
+    const messages = Object.values(dumpErrors);
+    document.getElementById('errors-placeholder').textContent =
+        messages.length ? messages.join(' / ') : '---';
 }
 
 function beginChartDrawing(target){
@@ -188,11 +207,7 @@ function beginChartDrawing(target){
 
 function getDataset(place){
     const chartConfig = window.freqChartData.config;
-    const dataset = chartConfig.data.datasets.find(it => it.place_id === place);
-    if(dataset === undefined){
-        return undefined;
-    }
-    return dataset.data;
+    return chartConfig.data.datasets.find(it => it.place_id === place);
 }
 const freqHistoryData = {};
 // Tracks the newest epoch actually shown per place, so a redelivered or
@@ -255,7 +270,10 @@ function beginWebsocket(target){
             console.log("unknown place:"+element.p);
             return;
         }
-        upsertDataPoint(dataset, element.t, element.f);
+        upsertDataPoint(dataset.data, element.t, element.f);
+        // A place with no data at load (404) starts hidden; show it as
+        // soon as its readings arrive instead of waiting for a re-init.
+        dataset.hidden = false;
         textModMsg.textContent = element.c + "users.";
         freqChart.update('quiet');
 

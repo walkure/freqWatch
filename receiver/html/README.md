@@ -15,9 +15,9 @@ freqWatchの静的フロントエンド(`index.html`)。Goのバイナリとは�
 ## テスト
 
 ```
-node --test html/chartData.test.mjs
+node --test html/chartData.test.mjs html/index.test.mjs
 ```
 
-追加インストール不要。Node組み込みのテストランナーを使う(Node 18以降。v22.11.0で動作確認済み)。`upsertDataPoint`/`isNewestReading`/`mergeDumpData`/`reconnectDelayMs`のみをカバーしており、`index.html`本体のDOM/Chart.js/WebSocket配線部分は自動化しておらず、ブラウザでの手動確認が必要。
+追加インストール不要。Node組み込みのテストランナーを使う(Node 18以降。v22.11.0で動作確認済み)。`chartData.test.mjs`は`chartData.js`の関数を、`index.test.mjs`は`index.html`の最初の(属性なしの)`<script>`をNodeの`vm`で動かし、DOM・WebSocket・fetchを差し替えて配線部分(再接続と`/dump`の読み直し、データの無いplaceの表示、placeごとのエラー表示)を確かめる。ページの処理はその`<script>`に置いておくこと。Chart.jsでの実際の描画は自動化しておらず、ブラウザでの手動確認が必要。
 
 手動確認時の注意: `<script type="module">`は`file://`で直接開くとCORSでブロックされる。`html/`ディレクトリ自体を何らかのHTTPサーバ(例: `python -m http.server`)で配信して開くこと。このページはもともと`fetch`/WebSocketを使うためHTTPが前提であり、新たな制約ではない(なお`index.html`内の`targetHost`が指すのはデータ取得元のreceiverであって、receiver自体はこの`html/`を配信していない点に注意)。
