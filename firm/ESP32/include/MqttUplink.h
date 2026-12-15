@@ -1,15 +1,15 @@
 #pragma once
 
-#include <Arduino.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <time.h>
 
-// WireGuardトンネル越しのMQTT publishで測定値を送るモジュール。ESP8266ファーム
-// (../ESP8266/src/MqttUplink.cpp)の移植で、topic/payloadの契約も同じ
-// (../ESP8266/CLAUDE.mdの「MQTT contract」)。観測(mqttUplinkPush())と送信を分けてあり、
-// 切断中も観測を積んでおき、つながったらmqttUplinkLoop()がまとめて送る。
+// WireGuardトンネル越しのMQTT publishで測定値を送るモジュール。topic/payloadの契約はESP8266ファームと
+// 同じ(../ESP8266/CLAUDE.mdの「MQTT contract」)。測定(mqttUplinkPush())と送信を分けてあり、
+// 切断中も測定値を積んでおき、つながったら送信タスクがまとめて送る。
 //
-// ESP32ではWiFiのイベント・AsyncTCP(MQTTのコールバック)・lwIP・pingがそれぞれ別のタスクで動く。
-// それらのコールバックではフラグを立てるだけにして、実際の処理はloop()のタスクで行う。
+// 送信タスク(uplink)がWireGuardの(再)接続・ping監視・キューの送信を受け持つ。MQTTの通信自体は
+// esp-mqttのタスクが行う(切れたら自動でつなぎ直す)。測定のタスクは通信に待たされない。
 
 // time()がNTP同期済みの正しいepochを返しているか(2023-11以降の値だけを正しいとみなす)
 constexpr time_t MIN_VALID_EPOCH = 1700000000;
@@ -17,11 +17,8 @@ inline bool epochValid(time_t t) {
   return t >= MIN_VALID_EPOCH;
 }
 
-// setup()から一度だけ呼ぶ(WiFi.begin()より前)
-void mqttUplinkSetup();
-
-// loop()から毎回呼ぶ。WireGuard/MQTTの(再)接続・ping監視・送信キューのdrainを行う
-void mqttUplinkLoop();
+// wifiStart()の後に一度だけ呼ぶ。送信タスクを始める
+void mqttUplinkStart();
 
 // 1秒ぶんの測定値をキューに積む。tsはその1秒[ts-1, ts]の終わりの実時刻(epoch秒)。
 // freqX10000は周波数を10000倍した整数(payloadの"f"は小数4桁で出す)
@@ -33,5 +30,5 @@ bool mqttUplinkConnected();
 // 送信待ちの件数(LCD表示用)
 size_t mqttUplinkQueueLength();
 
-// 最後に送信が順調だと確かめられた(PUBACKを受けた、またはMQTT接続中で送るものが無い)時刻のmillis()
-uint32_t mqttUplinkLastHealthyMs();
+// 送信が順調だと最後に確かめられた(PUBACKを受けた、またはMQTT接続中で送るものが無い)時刻からの経過ミリ秒
+uint32_t mqttUplinkUnhealthyMs();

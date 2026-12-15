@@ -1,28 +1,41 @@
-#include "MqttUplink.h"
+#include <MqttUplink.h>
 
-#include <ArduinoJson.h>
-#include <AsyncMqttClient.h>
-#include <WiFi.h>
-#include <esp_wireguard.h>
-#include <lwip/priv/tcpip_priv.h> // tcpip_api_call()
-#include <ping/ping_sock.h>
+#include <atomic>
+#include <stdio.h>
+#include <string>
 
+#include <Wifi.h>
 #include <const.h>
+
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "esp_wireguard.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "lwip/ip_addr.h"
+#include "lwip/priv/tcpip_priv.h" // tcpip_api_call()
+#include "mqtt_client.h"
+#include "ping/ping_sock.h"
 
 namespace {
 
-String mqttClientIdStr, mqttTopicStr;
-IPAddress mqttBrokerIP;
+constexpr const char *TAG = "uplink";
+
+uint32_t nowMs() {
+  return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+std::string mqttTopic;
 
 // ---------------------------------------------------------------------------
 // WireGuard
 //
-// このArduino coreのlwIPはコアロック(LWIP_TCPIP_CORE_LOCKING)が無効で、lwIPの関数はlwIPのタスク
-// (tcpip_thread)からしか安全に呼べない。WireGuardのライブラリはnetifの追加やDNSの問い合わせ、
-// ピアの状態の読み出しをそのまま行うので、tcpip_api_call()でlwIPのタスクに実行させる。
+// lwIPの関数はlwIPのタスク(tcpip_thread)からしか安全に呼べない(コアロックは無効)。WireGuardの
+// ライブラリはnetifの追加やDNSの問い合わせ、ピアの状態の読み出しをそのまま行うので、
+// tcpip_api_call()でlwIPのタスクに実行させる。
 // ---------------------------------------------------------------------------
-wireguard_ctx_t ctx = {0};
-wireguard_config_t wg_config = ESP_WIREGUARD_CONFIG_DEFAULT();
+wireguard_ctx_t ctx = {};
+wireguard_config_t wgConfig = ESP_WIREGUARD_CONFIG_DEFAULT();
 bool wgInitialized = false; // esp_wireguard_init()が済んだ
 bool wgReady = false;       // esp_wireguard_connect()が成功し、まだつなぎ直していない
 bool wgNeedConnect = false; // WireGuardを(つなぎ直しも含めて)つなぐ必要がある
@@ -52,14 +65,14 @@ esp_err_t runInTcpip(esp_err_t (*fn)()) {
 
 esp_err_t wgConnectInTcpip() {
   if (!wgInitialized) {
-    wg_config.private_key = wg_private_key;
-    wg_config.preshared_key = (wg_preshared_key && wg_preshared_key[0]) ? wg_preshared_key : nullptr;
-    wg_config.public_key = wg_peer_public_key;
-    wg_config.endpoint = wg_endpoint_host;
-    wg_config.port = wg_endpoint_port;
-    wg_config.address = wg_local_address;
-    wg_config.netmask = wg_netmask;
-    esp_err_t err = esp_wireguard_init(&wg_config, &ctx);
+    wgConfig.private_key = wg_private_key;
+    wgConfig.preshared_key = (wg_preshared_key && wg_preshared_key[0]) ? wg_preshared_key : nullptr;
+    wgConfig.public_key = wg_peer_public_key;
+    wgConfig.endpoint = wg_endpoint_host;
+    wgConfig.port = wg_endpoint_port;
+    wgConfig.address = wg_local_address;
+    wgConfig.netmask = wg_netmask;
+    esp_err_t err = esp_wireguard_init(&wgConfig, &ctx);
     if (err != ESP_OK) {
       return err;
     }
@@ -96,46 +109,22 @@ bool peerUp() {
 }
 
 // ---------------------------------------------------------------------------
-// 他のタスクからloop()への知らせ。コールバックではこれを立てるだけにする
-// ---------------------------------------------------------------------------
-volatile bool evWifiGotIP = false;        // WiFiのイベントタスク
-volatile bool evWifiDisconnected = false; // WiFiのイベントタスク
-volatile bool evMqttDisconnected = false; // AsyncTCPのタスク
-volatile bool evPingFailed = false;       // pingのタスク
-volatile bool pingRunning = false;        // pingのタスクが終わったらfalseにする
-
-// ---------------------------------------------------------------------------
-// MQTT
-// ---------------------------------------------------------------------------
-AsyncMqttClient mqttClient;
-
-// 再接続の予定(0なら予定なし)。ESP8266版のTicker(2秒後にconnect)の代わり
-uint32_t mqttReconnectAtMs = 0;
-bool mqttReconnectPending = false;
-constexpr uint32_t MQTT_RECONNECT_DELAY_MS = 2000;
-
-// MQTTの接続を始めてから、接続・切断のどちらのコールバックもまだ来ていない間true。
-// AsyncMqttClient::connect()は状態をCONNECTINGにしてからTCPの接続を始めるが、その場で失敗すると
-// どちらのコールバックも来ずにCONNECTINGのまま残り、以後のconnect()は何もしなくなる
-// (ESP8266版で見つかった問題)。MQTT_CONNECT_STUCK_MSを過ぎても決着しなければ切断状態に戻す。
-volatile bool mqttConnecting = false;
-uint32_t mqttConnectStartMs = 0;
-constexpr uint32_t MQTT_CONNECT_STUCK_MS = 120000;
-
-// ---------------------------------------------------------------------------
 // ping監視(ESP-IDFのping_sock)。実時刻の毎分7秒・37秒に4発打ち、3発以上失敗したら異常と判定して
-// MQTTを切り、WireGuardの再ハンドシェイクを起こす。WireGuardのピアが上がっている間だけ打つ。
+// WireGuardの再ハンドシェイクを起こし、MQTTをつなぎ直させる。WireGuardのピアが上がってから打つ。
+// 7秒・37秒はESP8266ファームと同じ(人が決める定期処理が集まりがちな0秒・30秒を避けた素数)。
 // ---------------------------------------------------------------------------
 constexpr uint32_t PING_INTERVAL_SEC = 30;
 constexpr uint32_t PING_PHASE_SEC = 7;
-bool pingActive = false;
+std::atomic<bool> pingActive{false};
+std::atomic<bool> pingRunning{false}; // pingのタスクが終わったらfalseにする
+std::atomic<bool> evPingFailed{false};
 int64_t lastPingSlot = -1; // 実時刻の30秒枠の番号。-1は「次の確認で今の枠を記録するだけ」
 uint32_t lastPingMs = 0;   // NTP同期前に最後に打った時刻
 
 void startPing() {
   pingActive = true;
   lastPingSlot = -1;
-  lastPingMs = millis();
+  lastPingMs = nowMs();
 }
 
 // pingを止める。打っている途中の結果は、pingActiveがfalseなので捨てられる
@@ -144,11 +133,11 @@ void stopPing() {
   evPingFailed = false;
 }
 
-void onPingEnd(esp_ping_handle_t hdl, void *args) {
+void onPingEnd(esp_ping_handle_t hdl, void *) {
   uint32_t sent = 0, received = 0;
   esp_ping_get_profile(hdl, ESP_PING_PROF_REQUEST, &sent, sizeof(sent));
   esp_ping_get_profile(hdl, ESP_PING_PROF_REPLY, &received, sizeof(received));
-  // 打っている途中でWiFiが切れた・ピアが落ちた(pingを止めた)なら、その結果は捨てる
+  // 打っている途中でWiFiが切れた・つなぎ直した(pingを止めた)なら、その結果は捨てる
   if (pingActive && sent - received > 2) {
     evPingFailed = true;
   }
@@ -180,8 +169,7 @@ void startPingSession() {
   }
 }
 
-// 実時刻の毎分PING_PHASE_SEC秒・+30秒にpingを打つ。loop()が止まって枠の秒を飛ばしても、
-// 枠が変わったことで拾う(枠の途中で1回だけ打つ)
+// 実時刻の毎分PING_PHASE_SEC秒・+30秒にpingを打つ。枠の秒を飛ばしても、枠が変わったことで拾う
 void schedulePing() {
   if (!pingActive) {
     return;
@@ -195,13 +183,24 @@ void schedulePing() {
       lastPingSlot = slot;
       startPingSession();
     }
-  } else if ((uint32_t)(millis() - lastPingMs) >= PING_INTERVAL_SEC * 1000) {
-    lastPingMs = millis();
+  } else if ((uint32_t)(nowMs() - lastPingMs) >= PING_INTERVAL_SEC * 1000) {
+    lastPingMs = nowMs();
     startPingSession();
   }
 }
 
-// WiFi(再)接続後、MQTT接続を始めるまでの段階。待ちはloop()を止めず、毎回条件を確認するだけにする
+// ---------------------------------------------------------------------------
+// MQTT(esp-mqtt)。切れたら自分でつなぎ直す(reconnect_timeout_msおき)
+// ---------------------------------------------------------------------------
+esp_mqtt_client_handle_t mqttClient = nullptr;
+bool mqttStarted = false;
+std::atomic<bool> mqttConnected{false};
+constexpr int MQTT_KEEPALIVE_SEC = 30;
+constexpr int MQTT_RECONNECT_MS = 5000;
+// PUBACKが来ないQoS1をesp-mqttが送り直すまでの時間。既定の1秒では、少し遅れただけで重複が増える
+constexpr int MQTT_RETRANSMIT_MS = 10000;
+
+// WiFi(再)接続後、MQTTを始めるまでの段階。待ちは送信タスクを止めず、毎回条件を確認するだけにする
 enum class LinkStage { Idle, WaitPeer, WaitTime };
 LinkStage linkStage = LinkStage::Idle;
 uint32_t lastStageCheckMs = 0;
@@ -209,234 +208,239 @@ constexpr uint32_t STAGE_CHECK_INTERVAL_MS = 1000;
 
 // ---------------------------------------------------------------------------
 // 送信待ちキュー
+//
+// 測定のタスクが積み(push)、送信タスクが送り、PUBACKはesp-mqttのタスクから届く。どれも
+// stateMuxを取ってから触る(取っている間はブロックする関数を呼ばない)。
+// 各件に通し番号(seq)を付け、PUBACK待ち(inflight)は番号で対応付ける。満杯で先頭を捨てても
+// 対応がずれない。
 // ---------------------------------------------------------------------------
+portMUX_TYPE stateMux = portMUX_INITIALIZER_UNLOCKED;
+
 struct SampleQueue {
   // 1Hzでおよそ5分ぶん。receiverは溜まり分をまとめて受けるので、ESP8266と同じ量にしておく
   static constexpr size_t CAPACITY = 300;
-  struct Entry { uint32_t freqX10000; time_t ts; };
+  struct Entry { uint32_t seq; uint32_t freqX10000; time_t ts; };
   Entry buf[CAPACITY];
   size_t head = 0, len = 0;
-  // 満杯なら最古の1件を捨ててtrueを返す
-  bool push(const Entry &e) {
-    buf[(head + len) % CAPACITY] = e;
-    if (len < CAPACITY) { len++; return false; }
-    head = (head + 1) % CAPACITY;
-    return true;
+  uint32_t nextSeq = 1;
+  void push(uint32_t freqX10000, time_t ts) {
+    buf[(head + len) % CAPACITY] = {nextSeq++, freqX10000, ts};
+    if (len < CAPACITY) { len++; return; }
+    head = (head + 1) % CAPACITY; // 満杯なら最古の1件を捨てる
   }
-  // 先頭からi番目(0=先頭)
-  bool at(size_t i, Entry &out) const { if (i >= len) return false; out = buf[(head + i) % CAPACITY]; return true; }
+  const Entry *front() const { return len ? &buf[head] : nullptr; }
+  // seqの件(無ければnullptr)
+  const Entry *find(uint32_t seq) const {
+    if (!len || seq < buf[head].seq) return nullptr;
+    size_t i = seq - buf[head].seq;
+    return i < len ? &buf[(head + i) % CAPACITY] : nullptr;
+  }
   void pop() { if (len) { head = (head + 1) % CAPACITY; len--; } }
 };
-SampleQueue sampleQueue; // loop()のタスクだけが触る
+SampleQueue sampleQueue;
 
-// 送信済み・PUBACK待ちの周波数データ。キューの先頭からinflightCount件がこの状態で、inflight[i]が
-// キューの先頭からi番目に対応する。PUBACKが返ってきたものだけをキューから消す(ESP8266版と同じ)。
-// PUBACKのコールバックはAsyncTCPのタスクから来るので、inflight・inflightCountはinflightMuxで守る。
+// 送信済み・PUBACK待ちの件。PUBACKが返ってきたものだけをキューから消す(ESP8266版と同じ)。
+// 同時にPUBACK待ちにするのはINFLIGHT_MAX件まで(溜まり分を一度に送り込まない)。
+// MQTTが切れてもPUBACK待ちのままにする(esp-mqttは送信済みのQoS1を自分で送り直す)。
+// INFLIGHT_TIMEOUT_MSを過ぎても返ってこなければ、esp-mqttが諦めた(outboxの期限切れ)とみなして
+// こちらから送り直す。esp-mqttのoutboxの期限(既定30秒)より長くしておく。
 constexpr size_t INFLIGHT_MAX = 5;
-constexpr uint32_t INFLIGHT_TIMEOUT_MS = 15000; // これを過ぎてもPUBACKが来なければ送り直す
-struct InflightEntry { uint16_t packetId; bool acked; uint32_t sentMs; };
+constexpr uint32_t INFLIGHT_TIMEOUT_MS = 45000;
+struct InflightEntry { int msgId; uint32_t seq; bool acked; uint32_t sentMs; };
 InflightEntry inflight[INFLIGHT_MAX];
 size_t inflightCount = 0;
-portMUX_TYPE inflightMux = portMUX_INITIALIZER_UNLOCKED;
+uint32_t nextSendSeq = 0; // 次に送る件のseq(0ならキューの先頭から)
 
-// 呼ぶ側でinflightMuxを取っておくこと
-void dropInflightHeadLocked() {
-  for (size_t i = 1; i < inflightCount; i++) inflight[i - 1] = inflight[i];
-  if (inflightCount) inflightCount--;
-}
-
-// inflightに登録する前に届いたPUBACKのpacketId(0は空き)。inflightMuxで守る
+// 登録する前に届いたPUBACKのmsg_id(0は空き)
 constexpr size_t EARLY_ACK_MAX = INFLIGHT_MAX * 2;
-uint16_t earlyAcks[EARLY_ACK_MAX] = {};
+int earlyAcks[EARLY_ACK_MAX] = {};
 size_t earlyAckNext = 0;
 
-uint32_t lastHealthyMs = 0;
+std::atomic<uint32_t> lastHealthyMs{0};
 
-// ---------------------------------------------------------------------------
-// コールバック(他のタスク)
-// ---------------------------------------------------------------------------
-void onMqttConnect(bool sessionPresent) {
-  mqttConnecting = false;
-  Serial.printf("MQTT connected. sessionPresent=%d\n", sessionPresent);
+// 以下、stateMuxを取ってから呼ぶ
+void removeInflightLocked(size_t i) {
+  for (size_t j = i + 1; j < inflightCount; j++) inflight[j - 1] = inflight[j];
+  inflightCount--;
 }
 
-void onMqttDisconnect(AsyncMqttClientDisconnectReason reason) {
-  mqttConnecting = false;
-  Serial.printf("MQTT disconnected. reason=%u\n", (unsigned)reason);
-  evMqttDisconnected = true;
-}
-
-void onMqttPublishAcked(uint16_t packetId) {
-  portENTER_CRITICAL(&inflightMux);
-  bool matched = false;
+void onPublishedLocked(int msgId) {
   for (size_t i = 0; i < inflightCount; i++) {
-    if (inflight[i].packetId == packetId) {
+    if (inflight[i].msgId == msgId) {
       inflight[i].acked = true;
-      matched = true;
-      break;
+      return;
     }
   }
-  if (!matched) {
-    // publish()が戻ってinflightに登録する前にPUBACKが届いた(AsyncTCPのタスクは別に動いている)。
-    // 登録するときに照らし合わせられるよう覚えておく
-    earlyAcks[earlyAckNext] = packetId;
-    earlyAckNext = (earlyAckNext + 1) % EARLY_ACK_MAX;
+  // enqueue()が戻って登録する前にPUBACKが届いた(esp-mqttのタスクは別に動いている)
+  earlyAcks[earlyAckNext] = msgId;
+  earlyAckNext = (earlyAckNext + 1) % EARLY_ACK_MAX;
+}
+
+void onMqttEvent(void *, esp_event_base_t, int32_t eventId, void *eventData) {
+  auto *event = static_cast<esp_mqtt_event_handle_t>(eventData);
+  switch ((esp_mqtt_event_id_t)eventId) {
+  case MQTT_EVENT_CONNECTED:
+    mqttConnected = true;
+    ESP_LOGI(TAG, "MQTT connected. sessionPresent=%d", event->session_present);
+    break;
+  case MQTT_EVENT_DISCONNECTED:
+    mqttConnected = false;
+    ESP_LOGW(TAG, "MQTT disconnected");
+    break;
+  case MQTT_EVENT_PUBLISHED:
+    portENTER_CRITICAL(&stateMux);
+    onPublishedLocked(event->msg_id);
+    portEXIT_CRITICAL(&stateMux);
+    break;
+  case MQTT_EVENT_ERROR:
+    if (event->error_handle) {
+      ESP_LOGW(TAG, "MQTT error type=%d sock_errno=%d",
+               event->error_handle->error_type, event->error_handle->esp_transport_sock_errno);
+    }
+    break;
+  default:
+    break;
   }
-  portEXIT_CRITICAL(&inflightMux);
 }
 
-void onWifiGotIP(WiFiEvent_t event, WiFiEventInfo_t info) {
-  evWifiGotIP = true;
-}
+void setupMqtt() {
+  static std::string uri, clientId;
+  uri = std::string("mqtt://") + mqtt_broker_tunnel_ip + ":" + std::to_string(mqtt_broker_port);
+  clientId = std::string("freq-esp32-") + device_id;
+  mqttTopic = std::string(mqtt_topic_prefix) + device_id; // 例: power/freq/kyoto-esp32
 
-void onWifiDisconnected(WiFiEvent_t event, WiFiEventInfo_t info) {
-  evWifiDisconnected = true;
-}
-
-// ---------------------------------------------------------------------------
-// loop()のタスクでの処理
-// ---------------------------------------------------------------------------
-void connectToMqtt() {
-  if (mqttClient.connected()) {
-    return;
+  esp_mqtt_client_config_t config = {};
+  config.broker.address.uri = uri.c_str();
+  config.credentials.client_id = clientId.c_str();
+  if (mqtt_username && mqtt_username[0]) {
+    config.credentials.username = mqtt_username;
+    config.credentials.authentication.password = mqtt_password;
   }
-  if (!mqttConnecting) {
-    mqttConnecting = true;
-    mqttConnectStartMs = millis();
-  }
-  mqttClient.connect();
+  config.session.disable_clean_session = true;
+  config.session.keepalive = MQTT_KEEPALIVE_SEC;
+  config.network.reconnect_timeout_ms = MQTT_RECONNECT_MS;
+  config.session.message_retransmit_timeout = MQTT_RETRANSMIT_MS;
+  mqttClient = esp_mqtt_client_init(&config);
+  esp_mqtt_client_register_event(mqttClient, MQTT_EVENT_ANY, onMqttEvent, nullptr);
 }
 
-void handleMqttDisconnected() {
-  if (WiFi.isConnected() && peerUp()) {
-    mqttReconnectPending = true;
-    mqttReconnectAtMs = millis() + MQTT_RECONNECT_DELAY_MS;
-  } else if (WiFi.isConnected()) {
-    // ピアが数分以上応答しないとpeer_is_upが偽になる(esp_wireguard v0.4.8)。待機段階に戻し、
-    // ピアが上がり直したらそこから接続させる(ESP8266版のonMqttDisconnect()を参照)
-    linkStage = LinkStage::WaitPeer;
-    stopPing();
+// ping失敗時。トンネルの向こうが応答しないので、MQTTの接続も捨ててつなぎ直させる。
+// 接続中にdisconnectを頼むと、esp-mqttは接続を切ってから自動再接続の待ち(reconnect_timeout_ms)に入る
+void forceMqttReconnect() {
+  if (mqttStarted && mqttConnected) {
+    esp_mqtt_client_disconnect(mqttClient);
   }
 }
 
 void drainSampleQueue() {
-  // PUBACKが返ってきた分を先頭から消す(MQTTは順に応答するので、通常は先頭から順に届く)
-  portENTER_CRITICAL(&inflightMux);
-  size_t acked = 0;
-  while (inflightCount > 0 && inflight[0].acked) {
-    dropInflightHeadLocked();
-    acked++;
-  }
-  portEXIT_CRITICAL(&inflightMux);
-  for (size_t i = 0; i < acked; i++) {
+  const uint32_t now = nowMs();
+  bool connected = mqttConnected;
+
+  portENTER_CRITICAL(&stateMux);
+  // PUBACKが返ってきた分を先頭から消す
+  bool progressed = false;
+  while (const SampleQueue::Entry *head = sampleQueue.front()) {
+    size_t i = 0;
+    while (i < inflightCount && inflight[i].seq != head->seq) i++;
+    if (i == inflightCount || !inflight[i].acked) break;
+    removeInflightLocked(i);
     sampleQueue.pop();
+    progressed = true;
   }
-  if (acked > 0) {
-    lastHealthyMs = millis();
+  // 満杯で捨てられた件のPUBACK待ちは忘れる
+  for (size_t i = 0; i < inflightCount;) {
+    if (!sampleQueue.find(inflight[i].seq)) {
+      removeInflightLocked(i);
+    } else {
+      i++;
+    }
+  }
+  // 長時間PUBACKが来なければ、PUBACK待ちを捨てて先頭から送り直す
+  if (connected && inflightCount > 0 && (uint32_t)(now - inflight[0].sentMs) > INFLIGHT_TIMEOUT_MS) {
+    inflightCount = 0;
+    nextSendSeq = 0;
+  }
+  if (connected && inflightCount == 0 && sampleQueue.len == 0) {
+    progressed = true; // つながっていて、送るものが無い
+  }
+  portEXIT_CRITICAL(&stateMux);
+  if (progressed) {
+    lastHealthyMs = now;
   }
 
-  if (!mqttClient.connected()) {
-    portENTER_CRITICAL(&inflightMux);
-    inflightCount = 0; // 再接続後に先頭から送り直す
-    portEXIT_CRITICAL(&inflightMux);
+  if (!connected) {
     return;
   }
 
-  // 先頭のPUBACKが長時間来なければ、届かなかったものとして送り直す
-  portENTER_CRITICAL(&inflightMux);
-  if (inflightCount > 0 && (uint32_t)(millis() - inflight[0].sentMs) > INFLIGHT_TIMEOUT_MS) {
-    inflightCount = 0;
-  }
-  size_t count = inflightCount;
-  portEXIT_CRITICAL(&inflightMux);
-
-  if (count == 0 && sampleQueue.len == 0) {
-    lastHealthyMs = millis(); // つながっていて、送るものが無い
-  }
-
-  SampleQueue::Entry e;
-  while (count < INFLIGHT_MAX && sampleQueue.at(count, e)) {
-    // 固定小数点のまま"整数部.小数部4桁"にする(floatの表現誤差を持ち込まない)
-    char freqStr[16];
-    snprintf(freqStr, sizeof(freqStr), "%lu.%04lu",
-             (unsigned long)(e.freqX10000 / 10000), (unsigned long)(e.freqX10000 % 10000));
-
-    StaticJsonDocument<64> doc;
-    doc["t"] = (uint32_t)e.ts;
-    doc["f"] = serialized(freqStr);
-    char payload[64];
-    size_t len = serializeJson(doc, payload, sizeof(payload));
-    uint16_t id = mqttClient.publish(mqttTopicStr.c_str(), 1, true, payload, len);
-    if (id == 0) {
-      break; // 送れなかった。次のloop()で再試行
+  while (true) {
+    SampleQueue::Entry e;
+    portENTER_CRITICAL(&stateMux);
+    const SampleQueue::Entry *head = sampleQueue.front();
+    if (head && (nextSendSeq == 0 || nextSendSeq < head->seq)) {
+      nextSendSeq = head->seq;
     }
-    portENTER_CRITICAL(&inflightMux);
+    const SampleQueue::Entry *next = (inflightCount < INFLIGHT_MAX) ? sampleQueue.find(nextSendSeq) : nullptr;
+    if (next) {
+      e = *next;
+    }
+    portEXIT_CRITICAL(&stateMux);
+    if (!next) {
+      break;
+    }
+
+    // 固定小数点のまま"整数部.小数部4桁"にする(floatの表現誤差を持ち込まない)
+    char payload[64];
+    int len = snprintf(payload, sizeof(payload), "{\"t\":%lu,\"f\":%lu.%04lu}", (unsigned long)e.ts,
+                       (unsigned long)(e.freqX10000 / 10000), (unsigned long)(e.freqX10000 % 10000));
+    int msgId = esp_mqtt_client_enqueue(mqttClient, mqttTopic.c_str(), payload, len, 1, 1, true);
+    if (msgId < 0) {
+      break; // 積めなかった。次の周期で再試行
+    }
+
+    portENTER_CRITICAL(&stateMux);
     bool ackedEarly = false;
     for (size_t i = 0; i < EARLY_ACK_MAX; i++) {
-      if (earlyAcks[i] == id) {
+      if (earlyAcks[i] == msgId) {
         earlyAcks[i] = 0;
         ackedEarly = true;
         break;
       }
     }
-    inflight[count] = {id, ackedEarly, millis()};
-    inflightCount = ++count;
-    portEXIT_CRITICAL(&inflightMux);
+    if (inflightCount < INFLIGHT_MAX) {
+      inflight[inflightCount++] = {msgId, e.seq, ackedEarly, now};
+    }
+    nextSendSeq = e.seq + 1;
+    portEXIT_CRITICAL(&stateMux);
   }
 }
 
-} // namespace
-
-void mqttUplinkSetup() {
-  mqttClientIdStr = String("freq-esp32-") + device_id;
-  mqttTopicStr = String(mqtt_topic_prefix) + device_id; // 例: power/freq/kyoto-esp32
-  mqttBrokerIP.fromString(mqtt_broker_tunnel_ip);
-  lastHealthyMs = millis();
-
-  mqttClient.onConnect(onMqttConnect);
-  mqttClient.onDisconnect(onMqttDisconnect);
-  mqttClient.onPublish(onMqttPublishAcked);
-  mqttClient.setServer(mqttBrokerIP, mqtt_broker_port);
-  mqttClient.setClientId(mqttClientIdStr.c_str());
-  mqttClient.setCleanSession(false);
-  if (mqtt_username && mqtt_username[0]) {
-    mqttClient.setCredentials(mqtt_username, mqtt_password);
-  }
-
-  WiFi.onEvent(onWifiGotIP, ARDUINO_EVENT_WIFI_STA_GOT_IP);
-  WiFi.onEvent(onWifiDisconnected, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
-}
-
-void mqttUplinkLoop() {
-  if (evWifiDisconnected) {
-    evWifiDisconnected = false;
-    stopPing();
-  }
-
-  if (evWifiGotIP) {
-    evWifiGotIP = false;
+void uplinkLoopOnce() {
+  static uint32_t seenGotIpCount = 0;
+  const uint32_t gotIp = wifiGotIpCount();
+  if (gotIp != seenGotIpCount) {
+    seenGotIpCount = gotIp;
     stopPing(); // WireGuardをつなぎ直すので、ピアが上がるまで止める
     wgReady = false;
     wgNeedConnect = true;
-    wgLastAttemptMs = millis() - WG_RETRY_MS; // すぐ試す
+    wgLastAttemptMs = nowMs() - WG_RETRY_MS; // すぐ試す
     linkStage = LinkStage::Idle;
   }
 
-  if (wgNeedConnect && WiFi.isConnected() && (uint32_t)(millis() - wgLastAttemptMs) >= WG_RETRY_MS) {
-    wgLastAttemptMs = millis();
+  if (wgNeedConnect && wifiConnected() && (uint32_t)(nowMs() - wgLastAttemptMs) >= WG_RETRY_MS) {
+    wgLastAttemptMs = nowMs();
     esp_err_t err = runInTcpip(wgConnectInTcpip);
     if (err == ESP_OK) {
       wgNeedConnect = false;
       wgReady = true;
       linkStage = LinkStage::WaitPeer;
-      lastStageCheckMs = millis() - STAGE_CHECK_INTERVAL_MS; // 次の確認をすぐ行う
+      lastStageCheckMs = nowMs() - STAGE_CHECK_INTERVAL_MS; // 次の確認をすぐ行う
     } else {
-      Serial.printf("WireGuard connect failed (%s), retrying in 5 s\n", esp_err_to_name(err));
+      ESP_LOGW(TAG, "WireGuard connect failed (%s), retrying in 5 s", esp_err_to_name(err));
     }
   }
 
-  if (linkStage != LinkStage::Idle && (uint32_t)(millis() - lastStageCheckMs) >= STAGE_CHECK_INTERVAL_MS) {
-    lastStageCheckMs = millis();
+  if (linkStage != LinkStage::Idle && (uint32_t)(nowMs() - lastStageCheckMs) >= STAGE_CHECK_INTERVAL_MS) {
+    lastStageCheckMs = nowMs();
     if (linkStage == LinkStage::WaitPeer && peerUp()) {
       runInTcpip(wgAddBrokerInTcpip);
       linkStage = LinkStage::WaitTime;
@@ -444,36 +448,19 @@ void mqttUplinkLoop() {
     }
     if (linkStage == LinkStage::WaitTime && epochValid(time(nullptr))) {
       linkStage = LinkStage::Idle;
-      connectToMqtt();
+      if (!mqttStarted) {
+        // 一度始めたら、以後の切断からはesp-mqttが自分でつなぎ直す
+        mqttStarted = esp_mqtt_client_start(mqttClient) == ESP_OK;
+      }
     }
-  }
-
-  if (evMqttDisconnected) {
-    evMqttDisconnected = false;
-    handleMqttDisconnected();
-  }
-
-  if (mqttReconnectPending && (int32_t)(millis() - mqttReconnectAtMs) >= 0) {
-    mqttReconnectPending = false;
-    connectToMqtt();
   }
 
   if (evPingFailed) {
     evPingFailed = false;
-    Serial.println("ping failed, forcing MQTT disconnect and WireGuard handshake");
-    // グレースフルなdisconnect()は死んだトンネル越しにACKを待ち続けるので、force=trueで即座に切る
-    mqttClient.disconnect(true);
-    runInTcpip(wgForceHandshakeInTcpip);
-  }
-
-  // MQTTの接続がCONNECTINGのまま固まっていたら(mqttConnectingの説明を参照)、切断状態に戻してつなぎ直す
-  if (mqttConnecting && !mqttClient.connected() &&
-      (uint32_t)(millis() - mqttConnectStartMs) >= MQTT_CONNECT_STUCK_MS) {
-    Serial.println("MQTT connect stuck, resetting");
-    mqttConnecting = false;
-    mqttClient.disconnect(true);
-    if (WiFi.isConnected() && peerUp()) {
-      connectToMqtt();
+    if (wifiConnected()) {
+      ESP_LOGW(TAG, "ping failed, forcing WireGuard handshake and MQTT reconnect");
+      runInTcpip(wgForceHandshakeInTcpip);
+      forceMqttReconnect();
     }
   }
 
@@ -481,23 +468,38 @@ void mqttUplinkLoop() {
   drainSampleQueue();
 }
 
-void mqttUplinkPush(uint32_t freqX10000, time_t ts) {
-  if (sampleQueue.push({freqX10000, ts})) {
-    // 満杯で最古の1件(=PUBACK待ちの先頭かもしれない)を捨てたので、対応関係を1つずらす
-    portENTER_CRITICAL(&inflightMux);
-    dropInflightHeadLocked();
-    portEXIT_CRITICAL(&inflightMux);
+void uplinkTask(void *) {
+  while (true) {
+    uplinkLoopOnce();
+    vTaskDelay(pdMS_TO_TICKS(20));
   }
 }
 
+} // namespace
+
+void mqttUplinkStart() {
+  lastHealthyMs = nowMs();
+  setupMqtt();
+  xTaskCreate(uplinkTask, "uplink", 6144, nullptr, 5, nullptr);
+}
+
+void mqttUplinkPush(uint32_t freqX10000, time_t ts) {
+  portENTER_CRITICAL(&stateMux);
+  sampleQueue.push(freqX10000, ts);
+  portEXIT_CRITICAL(&stateMux);
+}
+
 bool mqttUplinkConnected() {
-  return mqttClient.connected();
+  return mqttConnected;
 }
 
 size_t mqttUplinkQueueLength() {
-  return sampleQueue.len;
+  portENTER_CRITICAL(&stateMux);
+  size_t len = sampleQueue.len;
+  portEXIT_CRITICAL(&stateMux);
+  return len;
 }
 
-uint32_t mqttUplinkLastHealthyMs() {
-  return lastHealthyMs;
+uint32_t mqttUplinkUnhealthyMs() {
+  return nowMs() - lastHealthyMs;
 }

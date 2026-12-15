@@ -1,0 +1,131 @@
+#include <Wifi.h>
+
+#include <atomic>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include <const.h>
+
+#include "esp_event.h"
+#include "esp_log.h"
+#include "esp_netif.h"
+#include "esp_netif_sntp.h"
+#include "esp_timer.h"
+#include "esp_wifi.h"
+#include "mdns.h"
+#include "nvs_flash.h"
+
+namespace {
+
+constexpr const char *TAG = "wifi";
+constexpr const char *HOSTNAME = "freqdev";
+// 切れてからつなぎ直すまでの間隔。APが無い間に接続の試行を休みなく繰り返さないため
+constexpr uint64_t RECONNECT_DELAY_US = 2 * 1000 * 1000;
+
+esp_netif_t *staNetif = nullptr;
+esp_timer_handle_t reconnectTimer = nullptr;
+std::atomic<bool> connected{false};
+std::atomic<uint32_t> gotIpCount{0};
+std::atomic<uint32_t> ipAddr{0};
+
+void onReconnectTimer(void *)
+{
+    esp_wifi_connect();
+}
+
+void onEvent(void *, esp_event_base_t base, int32_t id, void *data)
+{
+    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START)
+    {
+        esp_wifi_connect();
+    }
+    else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED)
+    {
+        const auto *ev = static_cast<wifi_event_sta_disconnected_t *>(data);
+        connected = false;
+        ipAddr = 0;
+        ESP_LOGW(TAG, "disconnected (reason=%d), reconnecting", ev->reason);
+        esp_timer_stop(reconnectTimer); // 動いていなければエラーを返すだけ
+        esp_timer_start_once(reconnectTimer, RECONNECT_DELAY_US);
+    }
+    else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP)
+    {
+        const auto *ev = static_cast<ip_event_got_ip_t *>(data);
+        ipAddr = ev->ip_info.ip.addr;
+        connected = true;
+        gotIpCount++;
+        ESP_LOGI(TAG, "got ip " IPSTR, IP2STR(&ev->ip_info.ip));
+    }
+}
+
+} // namespace
+
+void wifiStart()
+{
+    esp_err_t err = nvs_flash_init(); // WiFiのドライバが使う
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND)
+    {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        err = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(err);
+
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+    staNetif = esp_netif_create_default_wifi_sta();
+    esp_netif_set_hostname(staNetif, HOSTNAME);
+
+    esp_timer_create_args_t timerArgs = {};
+    timerArgs.callback = onReconnectTimer;
+    timerArgs.name = "wifi_reconnect";
+    ESP_ERROR_CHECK(esp_timer_create(&timerArgs, &reconnectTimer));
+
+    wifi_init_config_t initConfig = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&initConfig));
+    ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM)); // 設定をフラッシュに書かない
+    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, onEvent, nullptr));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, onEvent, nullptr));
+
+    wifi_config_t wifiConfig = {};
+    strlcpy(reinterpret_cast<char *>(wifiConfig.sta.ssid), wifi_ssid, sizeof(wifiConfig.sta.ssid));
+    strlcpy(reinterpret_cast<char *>(wifiConfig.sta.password), wifi_passwd, sizeof(wifiConfig.sta.password));
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifiConfig));
+    ESP_ERROR_CHECK(esp_wifi_start());
+
+    // payloadのtはepoch秒なのでタイムゾーンは関係ない(ESP8266ファームに合わせてJSTにしておく)
+    setenv("TZ", "JST-9", 1);
+    tzset();
+    esp_sntp_config_t sntpConfig = ESP_NETIF_SNTP_DEFAULT_CONFIG_MULTIPLE(
+        3, ESP_SNTP_SERVER_LIST("ntp.jst.mfeed.ad.jp", "ntp.nict.jp", "time.google.com"));
+    ESP_ERROR_CHECK(esp_netif_sntp_init(&sntpConfig));
+
+    if (mdns_init() == ESP_OK)
+    {
+        mdns_hostname_set(HOSTNAME);
+    }
+}
+
+bool wifiConnected()
+{
+    return connected;
+}
+
+uint32_t wifiGotIpCount()
+{
+    return gotIpCount;
+}
+
+void wifiLocalIP(char *buf, size_t len)
+{
+    const uint32_t addr = ipAddr;
+    if (!connected || addr == 0)
+    {
+        buf[0] = '\0';
+        return;
+    }
+    esp_ip4_addr_t ip = {addr};
+    snprintf(buf, len, IPSTR, IP2STR(&ip));
+}

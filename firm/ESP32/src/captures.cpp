@@ -1,78 +1,94 @@
-#include <Arduino.h>
-
 #include <captures.h>
 #include <constexpr.h>
 
-void setupCapture()
+#include "driver/mcpwm_cap.h"
+#include "esp_attr.h"
+#include "esp_check.h"
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+
+namespace {
+
+constexpr const char *TAG = "capture";
+constexpr int CAPTURE_GPIO = 34;
+
+mcpwm_cap_timer_handle_t capTimer = nullptr;
+mcpwm_cap_channel_handle_t capChannel = nullptr;
+uint32_t timerHz = 0; // キャプチャタイマーの分解能(ESP32ではAPBの80MHz)
+
+portMUX_TYPE captureMux = portMUX_INITIALIZER_UNLOCKED;
+uint32_t filterFloor = 0; // これより長い間隔だけ数える(pivot_freq + 6 Hz相当)
+uint32_t filterCeil = 0;  // これより短い間隔だけ数える(pivot_freq - 6 Hz相当)
+uint32_t lastCapValue = 0;
+bool hasLastCap = false;
+// 1秒で最大(80MHz×1秒)なので32ビットに収まるが、loop()が遅れた場合に備えて64ビットで持つ
+uint64_t filteredSum = 0;
+uint32_t filteredCount = 0;
+
+bool IRAM_ATTR onCapture(mcpwm_cap_channel_handle_t, const mcpwm_capture_event_data_t *edata, void *)
 {
-    // GPIO 34
-    mcpwm_gpio_init(MCPWM_UNIT_0, MCPWM_CAP_0, 34);
-    mcpwm_capture_config_t input_capture_setup;
-    input_capture_setup.cap_edge = MCPWM_NEG_EDGE;
-    input_capture_setup.cap_prescale = 1;
-    input_capture_setup.capture_cb = input_capture_callback;
-    input_capture_setup.user_data = NULL;
-    mcpwm_capture_enable_channel(MCPWM_UNIT_0, MCPWM_SELECT_CAP0, &input_capture_setup);
-}
-
-portMUX_TYPE caputureCallbackMux = portMUX_INITIALIZER_UNLOCKED;
-volatile uint32_t _cap_value = 0;
-
-volatile uint32_t _cap_sum_value = 0;
-volatile uint16_t _cap_sum_count = 0;
-
-volatile uint32_t _cap_filtered_sum_value = 0;
-volatile uint16_t _cap_filtered_sum_count = 0;
-
-constexpr uint32_t filter_floor = APB_CLK_FREQ / (pivot_freq + 6); // 1230769
-constexpr uint32_t filter_ceil = APB_CLK_FREQ / (pivot_freq - 6);  // 1777777
-
-bool IRAM_ATTR input_capture_callback(mcpwm_unit_t mcpwm, mcpwm_capture_channel_id_t cap_channel, const cap_event_data_t *edata, void *user_data)
-{
-    static uint32_t old_cap_value = 0;
-
-    portENTER_CRITICAL_ISR(&caputureCallbackMux);
+    portENTER_CRITICAL_ISR(&captureMux);
     const uint32_t value = edata->cap_value;
-    _cap_value = value - old_cap_value;
-    old_cap_value = value;
-    _cap_sum_value += _cap_value;
-    _cap_sum_count++;
-
-    if (_cap_value > filter_floor && _cap_value < filter_ceil)
+    if (hasLastCap)
     {
-        _cap_filtered_sum_value += _cap_value;
-        _cap_filtered_sum_count++;
+        const uint32_t interval = value - lastCapValue;
+        if (interval > filterFloor && interval < filterCeil)
+        {
+            filteredSum += interval;
+            filteredCount++;
+        }
     }
-
-    portEXIT_CRITICAL_ISR(&caputureCallbackMux);
-
+    lastCapValue = value;
+    hasLastCap = true;
+    portEXIT_CRITICAL_ISR(&captureMux);
     return false;
 }
 
-void get_captured_freqs(float *simple, float *filtered)
+} // namespace
+
+esp_err_t setupCapture()
 {
-    portENTER_CRITICAL_ISR(&caputureCallbackMux);
-    auto sum_value = _cap_sum_value;
-    auto sum_count = _cap_sum_count;
-    auto filtered_sum_value = _cap_filtered_sum_value;
-    auto filtered_sum_count = _cap_filtered_sum_count;
+    mcpwm_capture_timer_config_t timerConfig = {};
+    timerConfig.group_id = 0;
+    timerConfig.clk_src = MCPWM_CAPTURE_CLK_SRC_DEFAULT;
+    ESP_RETURN_ON_ERROR(mcpwm_new_capture_timer(&timerConfig, &capTimer), TAG, "new capture timer");
+    ESP_RETURN_ON_ERROR(mcpwm_capture_timer_get_resolution(capTimer, &timerHz), TAG, "get resolution");
+    filterFloor = timerHz / (pivot_freq + 6);
+    filterCeil = timerHz / (pivot_freq - 6);
+    ESP_LOGI(TAG, "capture timer %lu Hz, interval filter (%lu, %lu)",
+             (unsigned long)timerHz, (unsigned long)filterFloor, (unsigned long)filterCeil);
 
-    _cap_sum_count = 0;
-    _cap_sum_value = 0;
-    _cap_filtered_sum_value = 0;
-    _cap_filtered_sum_count = 0;
-    portEXIT_CRITICAL_ISR(&caputureCallbackMux);
+    mcpwm_capture_channel_config_t channelConfig = {};
+    channelConfig.gpio_num = CAPTURE_GPIO;
+    channelConfig.prescale = 1;
+    channelConfig.flags.neg_edge = true;
+    channelConfig.flags.pos_edge = false;
+    ESP_RETURN_ON_ERROR(mcpwm_new_capture_channel(capTimer, &channelConfig, &capChannel), TAG, "new capture channel");
 
-    auto average_count = (float)sum_value / sum_count;
-    *simple = (float)APB_CLK_FREQ / average_count;
+    mcpwm_capture_event_callbacks_t callbacks = {};
+    callbacks.on_cap = onCapture;
+    ESP_RETURN_ON_ERROR(mcpwm_capture_channel_register_event_callbacks(capChannel, &callbacks, nullptr), TAG, "register callback");
+    ESP_RETURN_ON_ERROR(mcpwm_capture_channel_enable(capChannel), TAG, "enable channel");
+    ESP_RETURN_ON_ERROR(mcpwm_capture_timer_enable(capTimer), TAG, "enable timer");
+    ESP_RETURN_ON_ERROR(mcpwm_capture_timer_start(capTimer), TAG, "start timer");
+    return ESP_OK;
+}
 
-    if (filtered_sum_count > 0)
+bool takeCapturedFreqX10000(uint32_t *freqX10000)
+{
+    portENTER_CRITICAL(&captureMux);
+    const uint64_t sum = filteredSum;
+    const uint32_t count = filteredCount;
+    filteredSum = 0;
+    filteredCount = 0;
+    portEXIT_CRITICAL(&captureMux);
+
+    if (count == 0 || sum == 0)
     {
-        average_count = (float)filtered_sum_value / filtered_sum_count;
-        *filtered = (float)APB_CLK_FREQ / average_count;
+        return false;
     }
-    else
-    {
-        *filtered = 0.;
-    }
+    // 周波数 = timerHz / (sum / count)。浮動小数点を通さず、10000倍して四捨五入する
+    const uint64_t num = (uint64_t)timerHz * 10000ULL * count;
+    *freqX10000 = (uint32_t)((num + sum / 2) / sum);
+    return true;
 }

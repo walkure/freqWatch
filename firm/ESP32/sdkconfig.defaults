@@ -1,0 +1,13 @@
+# 1秒の区切りを実時刻の秒の変わり目に1ms単位で合わせるため(既定の100Hzでは10ms単位になる)
+CONFIG_FREERTOS_HZ=1000
+
+# WireGuardの受信・タイマー(ハンドシェイクの暗号処理を含む)はlwIPのタスクで動く。既定の3072バイトでは余裕が無い
+CONFIG_LWIP_TCPIP_TASK_STACK_SIZE=6144
+
+# NTPサーバーを3つ指定する(ESP8266ファームと同じ)
+CONFIG_LWIP_SNTP_MAX_SERVERS=3
+
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+
+# 既定のパーティション表(アプリ1MB)には入りきらないので、アプリ1.5MBのものにする
+CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y

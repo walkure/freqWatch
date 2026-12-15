@@ -4,3 +4,5 @@
 .vscode/launch.json
 .vscode/ipch
 const.cpp
+sdkconfig.esp32dev
+managed_components

@@ -1,0 +1,3 @@
+dependencies:
+  # mDNS(freqdev.local)。ESP-IDF 5からは本体に含まれず、コンポーネントマネージャーで取る
+  espressif/mdns: "^1.8.0"
