@@ -94,12 +94,16 @@ void wifiStart()
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifiConfig));
     ESP_ERROR_CHECK(esp_wifi_start());
+    // 省電力(既定のWIFI_PS_MIN_MODEM)を切る。受信がDTIMの周期まで待たされ、NTPの応答の遅れが行きと帰りで偏る(往復の補正で消えない)ため
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
 
     // payloadのtはepoch秒なのでタイムゾーンは関係ない(ESP8266ファームに合わせてJSTにしておく)
     setenv("TZ", "JST-9", 1);
     tzset();
     esp_sntp_config_t sntpConfig = ESP_NETIF_SNTP_DEFAULT_CONFIG_MULTIPLE(
         3, ESP_SNTP_SERVER_LIST("ntp.jst.mfeed.ad.jp", "ntp.nict.jp", "time.google.com"));
+    // 2回目以降の同期で時刻を飛ばさず、adjtime()で少しずつ合わせる(ずれが大きいときはESP-IDFが飛ばす)
+    sntpConfig.smooth_sync = true;
     ESP_ERROR_CHECK(esp_netif_sntp_init(&sntpConfig));
 
     if (mdns_init() == ESP_OK)
