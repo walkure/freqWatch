@@ -10,6 +10,10 @@
 //
 // 送信タスク(uplink)がWireGuardの(再)接続・ping監視・キューの送信を受け持つ。MQTTの通信自体は
 // esp-mqttのタスクが行う(切れたら自動でつなぎ直す)。測定のタスクは通信に待たされない。
+//
+// 電波を出すのは、なるべく実時刻の各秒の+0.25〜0.7秒に寄せる。1秒の区切りは秒の変わり目の前後0.2秒の
+// エッジに直線を当てはめて決めるので、その間に送信の電流で入力のエッジが動かないようにするため
+// (DEVLOG.mdの「送信のタイミング」)。
 
 // time()がNTP同期済みの正しいepochを返しているか(2023-11以降の値だけを正しいとみなす)
 constexpr time_t MIN_VALID_EPOCH = 1700000000;
@@ -26,6 +30,13 @@ void mqttUplinkPush(uint32_t freqX10000, time_t ts);
 
 // MQTTブローカーに接続中か(LCD表示用)
 bool mqttUplinkConnected();
+
+// statusトピック(retain=true)に送るJSONを渡す。送るまでに次が来たら新しい方だけを送る
+void mqttUplinkPushStatus(const char *json);
+
+// errorトピック(retain=false)に送るJSONを渡す。キューに積まず、送るまでに次が来たら新しい方だけを送る
+// (エラーの状態が続く間は毎秒呼ばれるので、取りこぼしても次の秒に送られる。ESP8266と同じ)
+void mqttUplinkPushError(const char *json);
 
 // 送信待ちの件数(LCD表示用)
 size_t mqttUplinkQueueLength();

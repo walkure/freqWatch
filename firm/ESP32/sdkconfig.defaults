@@ -1,6 +1,9 @@
 # 1秒の区切りを実時刻の秒の変わり目に1ms単位で合わせるため(既定の100Hzでは10ms単位になる)
 CONFIG_FREERTOS_HZ=1000
 
+# 測定のタスク(app_main)はstatusのJSON(768バイト)を組み立ててprintfするので、既定の3584バイトでは足りない
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+
 # WireGuardの受信・タイマー(ハンドシェイクの暗号処理を含む)はlwIPのタスクで動く。既定の3072バイトでは余裕が無い
 CONFIG_LWIP_TCPIP_TASK_STACK_SIZE=6144
 

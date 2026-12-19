@@ -1,45 +1,65 @@
 #include <captures.h>
-#include <constexpr.h>
+
+#include <EdgeFilter.h>
 
 #include "driver/mcpwm_cap.h"
 #include "esp_attr.h"
 #include "esp_check.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 
 namespace {
 
 constexpr const char *TAG = "capture";
 constexpr int CAPTURE_GPIO = 34;
+constexpr uint32_t MIN_INTERVAL_MS = 13; // これ未満の間隔はノイズとして捨てる(../CH32V003/PROTOCOL.mdと同じ)
+constexpr uint32_t GAP_MS = 30;          // これより空いたら区間を変える(同上)
 
 mcpwm_cap_timer_handle_t capTimer = nullptr;
 mcpwm_cap_channel_handle_t capChannel = nullptr;
-uint32_t timerHz = 0; // キャプチャタイマーの分解能(ESP32ではAPBの80MHz)
+uint32_t timerHz = 0;
+uint32_t ticksPerUs = 0;
 
+// 以下、割り込みと測定のタスクの両方が触るので、captureMuxを取ってから触る
 portMUX_TYPE captureMux = portMUX_INITIALIZER_UNLOCKED;
-uint32_t filterFloor = 0; // これより長い間隔だけ数える(pivot_freq + 6 Hz相当)
-uint32_t filterCeil = 0;  // これより短い間隔だけ数える(pivot_freq - 6 Hz相当)
-uint32_t lastCapValue = 0;
-bool hasLastCap = false;
-// 1秒で最大(80MHz×1秒)なので32ビットに収まるが、loop()が遅れた場合に備えて64ビットで持つ
-uint64_t filteredSum = 0;
-uint32_t filteredCount = 0;
+EdgeFilter filter;
+bool haveLastCap = false;
+uint32_t lastCap = 0;
+uint64_t lastTs = 0;
+int64_t lastArrUs = 0;
+int64_t lastEdgeUs = 0;
+uint32_t overflowCount = 0;
+
+// 60Hzで約4秒分。測定のタスクは50msおきに取り出す
+constexpr size_t RING_SIZE = 256;
+CaptureEdge ring[RING_SIZE];
+size_t ringHead = 0, ringLen = 0;
 
 bool IRAM_ATTR onCapture(mcpwm_cap_channel_handle_t, const mcpwm_capture_event_data_t *edata, void *)
 {
+    const int64_t arrUs = esp_timer_get_time();
+    const uint32_t cap = edata->cap_value;
     portENTER_CRITICAL_ISR(&captureMux);
-    const uint32_t value = edata->cap_value;
-    if (hasLastCap)
+    const uint64_t ts = haveLastCap ? extendCapture(lastTs, lastCap, lastArrUs, cap, arrUs, ticksPerUs) : cap;
+    haveLastCap = true;
+    lastCap = cap;
+    lastTs = ts;
+    lastArrUs = arrUs;
+    uint32_t seg, n;
+    if (filter.accept(ts, &seg, &n))
     {
-        const uint32_t interval = value - lastCapValue;
-        if (interval > filterFloor && interval < filterCeil)
+        lastEdgeUs = arrUs;
+        if (ringLen < RING_SIZE)
         {
-            filteredSum += interval;
-            filteredCount++;
+            ring[(ringHead + ringLen) % RING_SIZE] = {seg, n, ts, arrUs};
+            ringLen++;
+        }
+        else
+        {
+            overflowCount++;
         }
     }
-    lastCapValue = value;
-    hasLastCap = true;
     portEXIT_CRITICAL_ISR(&captureMux);
     return false;
 }
@@ -53,10 +73,10 @@ esp_err_t setupCapture()
     timerConfig.clk_src = MCPWM_CAPTURE_CLK_SRC_DEFAULT;
     ESP_RETURN_ON_ERROR(mcpwm_new_capture_timer(&timerConfig, &capTimer), TAG, "new capture timer");
     ESP_RETURN_ON_ERROR(mcpwm_capture_timer_get_resolution(capTimer, &timerHz), TAG, "get resolution");
-    filterFloor = timerHz / (pivot_freq + 6);
-    filterCeil = timerHz / (pivot_freq - 6);
-    ESP_LOGI(TAG, "capture timer %lu Hz, interval filter (%lu, %lu)",
-             (unsigned long)timerHz, (unsigned long)filterFloor, (unsigned long)filterCeil);
+    ticksPerUs = timerHz / 1000000;
+    filter.minTicks = (uint64_t)timerHz * MIN_INTERVAL_MS / 1000;
+    filter.gapTicks = (uint64_t)timerHz * GAP_MS / 1000;
+    ESP_LOGI(TAG, "capture timer %lu Hz", (unsigned long)timerHz);
 
     mcpwm_capture_channel_config_t channelConfig = {};
     channelConfig.gpio_num = CAPTURE_GPIO;
@@ -74,21 +94,29 @@ esp_err_t setupCapture()
     return ESP_OK;
 }
 
-bool takeCapturedFreqX10000(uint32_t *freqX10000)
+uint32_t captureTickHz()
+{
+    return timerHz;
+}
+
+size_t captureTakeEdges(CaptureEdge *out, size_t max)
 {
     portENTER_CRITICAL(&captureMux);
-    const uint64_t sum = filteredSum;
-    const uint32_t count = filteredCount;
-    filteredSum = 0;
-    filteredCount = 0;
-    portEXIT_CRITICAL(&captureMux);
-
-    if (count == 0 || sum == 0)
+    size_t n = ringLen < max ? ringLen : max;
+    for (size_t i = 0; i < n; i++)
     {
-        return false;
+        out[i] = ring[(ringHead + i) % RING_SIZE];
     }
-    // 周波数 = timerHz / (sum / count)。浮動小数点を通さず、10000倍して四捨五入する
-    const uint64_t num = (uint64_t)timerHz * 10000ULL * count;
-    *freqX10000 = (uint32_t)((num + sum / 2) / sum);
-    return true;
+    ringHead = (ringHead + n) % RING_SIZE;
+    ringLen -= n;
+    portEXIT_CRITICAL(&captureMux);
+    return n;
+}
+
+CaptureStats captureStats()
+{
+    portENTER_CRITICAL(&captureMux);
+    CaptureStats st = {filter.accepted, filter.rejected, filter.segments, overflowCount, filter.haveAcc, lastEdgeUs};
+    portEXIT_CRITICAL(&captureMux);
+    return st;
 }

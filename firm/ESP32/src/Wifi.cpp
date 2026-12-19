@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/time.h>
 #include <time.h>
 
 #include <const.h>
@@ -14,6 +15,7 @@
 #include "esp_netif_sntp.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
+#include "freertos/FreeRTOS.h"
 #include "mdns.h"
 #include "nvs_flash.h"
 
@@ -29,6 +31,26 @@ esp_timer_handle_t reconnectTimer = nullptr;
 std::atomic<bool> connected{false};
 std::atomic<uint32_t> gotIpCount{0};
 std::atomic<uint32_t> ipAddr{0};
+
+// SNTPの記録。コールバックはlwIPのタスクから呼ばれ、読むのは測定のタスクなのでsntpMuxを取る
+portMUX_TYPE sntpMux = portMUX_INITIALIZER_UNLOCKED;
+uint32_t sntpSyncs = 0;
+int64_t sntpLastSyncMonoUs = 0;
+int64_t sntpLastDeltaUs = 0;
+
+// 時刻を合わせた直後に呼ばれる。2回目以降(smooth_sync)はadjtime()を始めただけで時計はまだ動いていないので、
+// tvとの差がこの回に合わせる量になる
+void onSntpSync(struct timeval *tv)
+{
+    struct timeval now;
+    gettimeofday(&now, nullptr);
+    const int64_t delta = ((int64_t)tv->tv_sec - now.tv_sec) * 1000000 + ((int64_t)tv->tv_usec - now.tv_usec);
+    portENTER_CRITICAL(&sntpMux);
+    sntpSyncs++;
+    sntpLastSyncMonoUs = esp_timer_get_time();
+    sntpLastDeltaUs = delta;
+    portEXIT_CRITICAL(&sntpMux);
+}
 
 void onReconnectTimer(void *)
 {
@@ -104,6 +126,7 @@ void wifiStart()
         3, ESP_SNTP_SERVER_LIST("ntp.jst.mfeed.ad.jp", "ntp.nict.jp", "time.google.com"));
     // 2回目以降の同期で時刻を飛ばさず、adjtime()で少しずつ合わせる(ずれが大きいときはESP-IDFが飛ばす)
     sntpConfig.smooth_sync = true;
+    sntpConfig.sync_cb = onSntpSync;
     ESP_ERROR_CHECK(esp_netif_sntp_init(&sntpConfig));
 
     if (mdns_init() == ESP_OK)
@@ -132,4 +155,28 @@ void wifiLocalIP(char *buf, size_t len)
     }
     esp_ip4_addr_t ip = {addr};
     snprintf(buf, len, IPSTR, IP2STR(&ip));
+}
+
+int wifiRssi()
+{
+    wifi_ap_record_t ap;
+    if (!connected || esp_wifi_sta_get_ap_info(&ap) != ESP_OK)
+    {
+        return 0;
+    }
+    return ap.rssi;
+}
+
+SntpStats wifiSntpStats()
+{
+    SntpStats st;
+    portENTER_CRITICAL(&sntpMux);
+    st.syncs = sntpSyncs;
+    st.lastSyncMonoUs = sntpLastSyncMonoUs;
+    st.lastDeltaUs = sntpLastDeltaUs;
+    portEXIT_CRITICAL(&sntpMux);
+    struct timeval pending = {};
+    adjtime(nullptr, &pending);
+    st.pendingUs = (int64_t)pending.tv_sec * 1000000 + pending.tv_usec;
+    return st;
 }

@@ -16,6 +16,8 @@ pio device monitor -p COMx -b 115200
 - mDNSはESP-IDFのコンポーネントマネージャーで取ります(`src/idf_component.yml`、版は`dependencies.lock`)。
 - esptoolが`No module named 'intelhex'`で止まったら、PlatformIOのPython環境に入れてください(`~/.platformio/penv/Scripts/python -m pip install intelhex`)。
 - Arduino版は`6676593`にあります。
+- `EdgeWindower`・`EdgeFilter`(ESP-IDFに依存しない部分)のテストは`pio test -e native`でPC上で走ります。
+- 試したこと・やめたことの記録は[DEVLOG.md](DEVLOG.md)にあります。
 
 ## config
 
@@ -29,7 +31,10 @@ pio device monitor -p COMx -b 115200
 
 ## しくみ
 
-- 測定(`main.cpp`の`app_main`): MCPWMのキャプチャで立ち下がりの間隔を数え、実時刻の秒が変わるたびに直前の1秒を締めます。公称周波数±6Hzに入る間隔だけを使い、周波数×10000の整数で扱います(浮動小数点を通さない)。
+- 測定(`captures.cpp`の割り込み、`main.cpp`の`app_main`、`EdgeWindower.cpp`)
+  - MCPWMのキャプチャで立ち下がりを捉え、エッジ1本ごとに時刻を記録します。13ms未満の間隔のエッジ(ノイズのパルス)は捨て、30msより空いたら区間を変えます。
+  - 実時刻の各秒Nについて、Nに一番近いエッジの前後12本(約±0.2秒)に直線を当てはめ、直線の上でちょうど秒Nの位置を1秒の区切りにします。直線から50µs以上離れたエッジは外して当て直します。区切りのエッジ1本のずれが値にそのまま出ないようにするためです(MEASUREMENT_NOTES.md)。
+  - 秒Nの値は、区切りの後ろのエッジが揃う約0.22秒後に決まります。周波数は×10000の整数で扱います(浮動小数点を通さない)。
 - 送信(`MqttUplink.cpp`の`uplink`タスク): WireGuardの(再)接続、ping監視、送信待ちキューの送信。MQTTの通信はesp-mqttのタスクが行い、切れたら自分でつなぎ直します。
 - WireGuardのライブラリの呼び出しは`tcpip_api_call()`でlwIPのタスクに実行させます(lwIPのコアロックが無効なため)。WireGuardの受信・タイマーはlwIPのタスクで動くので、そのスタックを`sdkconfig.defaults`で6144バイトにしています。毎分0秒に、各タスクのスタックの残りの最小値をシリアルに出します。
 
@@ -39,11 +44,23 @@ topic・payloadはESP8266ファームと同じ契約です(`../ESP8266/CLAUDE.md
 
 - payload: JSON `{"t": <epoch秒>, "f": <周波数、小数4桁>}`。`t=N`は実時刻の区間[N-1, N]の測定値です。
 - QoS1・retain=true・cleanSession=false。
-- 範囲内のパルスが無かった秒、NTPで時刻が合う前の秒、1秒ちょうどにならなかった区間(時計が跳んだときなど)は送りません。
+- 区切りが作れなかった秒(信号断の前後、区切りのエッジが周期の数と合わないほどずれた秒)と、NTPで時刻が合う前の秒は送りません。値を作って埋めることはしません。
 - 切断中の測定値は最大300件(約5分)まで溜めておき、つながり直したら元の`t`のまま送ります。
-- ブローカーへのping(毎分7秒・37秒)が続けて失敗したら、WireGuardのハンドシェイクをやり直し、MQTTをつなぎ直させます。送信が10分間うまくいかなければ再起動します。
+- ブローカーへのping(毎分7秒・37秒の+0.3秒から4発)が続けて失敗したら、WireGuardのハンドシェイクをやり直し、MQTTをつなぎ直させます。送信が10分間うまくいかなければ再起動します。
+- 電波を出すのは、なるべく各秒の+0.25〜0.7秒に寄せます。区切りの当てはめに使うエッジ(秒の変わり目の前後0.2秒)が、送信の電流で動かないようにするためです(DEVLOG.mdの8節)。
 
-ESP8266ファームと違い、status/errorのサブトピックは送りません。
+### status・error
+
+ESP8266ファームと同じサブトピックに送ります。
+
+- error: `<topic>/error`、QoS1・retain=false。最後のエッジから1.5秒以上空いている間、毎秒`{"t", "type": "no_zerocross_signal", "detail": 0}`を送ります。
+- status: `<topic>/status`、QoS1・retain=true。毎分23秒(とNTPで時刻が合った最初の秒)に送ります。
+  - `t`、`up`(起動からの秒)、`rst`(リセットの理由: `poweron`・`sw`・`panic`・`task_wdt`・`brownout`など)、`rssi`(dBm)、`heap`・`heapmin`(空きヒープの今の値と最小値、バイト)
+  - 入力: `edges`(採ったエッジ)、`rej`(13ms未満で捨てたエッジ)、`segs`(区間を始めた回数)、`eovf`(リングバッファが一杯で捨てたエッジ)、`nosig`(信号が無かった秒)
+  - 区切り: `wout`(出した秒)、`wnob`(区切りにできるエッジが無かった秒)、`wseg`(前の区切りと区間が違った秒)、`wtail`・`whead`(区切りのエッジが区間の最後・最初だった秒)、`wedge`(区切り間の長さが周期の数と合わなかった秒)、`wfitd`(当てはめで外したエッジ)、`wfitx`(外しきれず当てはめをあきらめた区切り)、`witpx`(補間した窓の長さが1秒から外れた秒)、`woffr`(時刻の対応づけをやり直した回数)、`wtrim`(溜めきれずに捨てたエッジ)、`wrst`(時計が飛んで区切り直した回数)
+  - SNTP: `ntpn`(合わせた回数)、`ntpa`(最後に合わせてからの秒、まだなら−1)、`ntpd`(最後に合わせたときの、サーバの時刻−自分の時計、µs。初回は約0)、`ntpp`(`adjtime()`でまだ合わせ終わっていない量、µs)
+  - `mq`(送信待ちの件数)、`wcon`(Wi-FiでIPを取った回数)、`stit`・`smqtt`・`supl`・`smain`(lwIP・esp-mqtt・uplink・測定の各タスクのスタックの残りの最小値、バイト)
+  - どれも起動からの累計です(再接続では戻りません)。
 
 `/metrics`(Prometheus形式)は今までどおり端末から直接返します。
 

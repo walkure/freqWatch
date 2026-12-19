@@ -2,7 +2,9 @@
 
 #include <atomic>
 #include <stdio.h>
+#include <string.h>
 #include <string>
+#include <sys/time.h>
 
 #include <Wifi.h>
 #include <const.h>
@@ -25,7 +27,18 @@ uint32_t nowMs() {
   return (uint32_t)(esp_timer_get_time() / 1000);
 }
 
-std::string mqttTopic;
+std::string mqttTopic, statusTopic, errorTopic;
+
+// 電波を出してよい、実時刻の秒の中の範囲(µs)。区切りの当てはめに使うエッジ(秒の変わり目の前後0.2秒)を避ける。
+// 値は秒Nの区切りが決まる+0.22秒過ぎに積まれるので、その直後から送れるようにしてある
+constexpr int64_t SEND_PHASE_BEGIN_US = 250000;
+constexpr int64_t SEND_PHASE_END_US = 700000;
+
+bool inSendPhase() {
+  struct timeval tv;
+  gettimeofday(&tv, nullptr);
+  return tv.tv_usec >= SEND_PHASE_BEGIN_US && tv.tv_usec < SEND_PHASE_END_US;
+}
 
 // ---------------------------------------------------------------------------
 // WireGuard
@@ -112,9 +125,11 @@ bool peerUp() {
 // ping監視(ESP-IDFのping_sock)。実時刻の毎分7秒・37秒に4発打ち、3発以上失敗したら異常と判定して
 // WireGuardの再ハンドシェイクを起こし、MQTTをつなぎ直させる。WireGuardのピアが上がってから打つ。
 // 7秒・37秒はESP8266ファームと同じ(人が決める定期処理が集まりがちな0秒・30秒を避けた素数)。
+// 秒の+0.3秒から0.1秒おきに打ち、4発目(+0.6秒)まで送信の範囲(SEND_PHASE_*)に収める。
 // ---------------------------------------------------------------------------
 constexpr uint32_t PING_INTERVAL_SEC = 30;
 constexpr uint32_t PING_PHASE_SEC = 7;
+constexpr int64_t PING_OFFSET_US = 300000;
 std::atomic<bool> pingActive{false};
 std::atomic<bool> pingRunning{false}; // pingのタスクが終わったらfalseにする
 std::atomic<bool> evPingFailed{false};
@@ -154,7 +169,7 @@ void startPingSession() {
     return;
   }
   config.count = 4;
-  config.interval_ms = 200;
+  config.interval_ms = 100;
   config.timeout_ms = 1000;
   esp_ping_callbacks_t cbs = {};
   cbs.on_ping_end = onPingEnd;
@@ -169,14 +184,16 @@ void startPingSession() {
   }
 }
 
-// 実時刻の毎分PING_PHASE_SEC秒・+30秒にpingを打つ。枠の秒を飛ばしても、枠が変わったことで拾う
+// 実時刻の毎分PING_PHASE_SEC秒・+30秒の+0.3秒にpingを打つ。枠の時刻を飛ばしても、枠が変わったことで拾う
 void schedulePing() {
   if (!pingActive) {
     return;
   }
-  time_t now = time(nullptr);
-  if (epochValid(now)) {
-    int64_t slot = ((int64_t)now - PING_PHASE_SEC) / PING_INTERVAL_SEC;
+  struct timeval tv;
+  gettimeofday(&tv, nullptr);
+  if (epochValid(tv.tv_sec)) {
+    const int64_t nowUs = (int64_t)tv.tv_sec * 1000000 + tv.tv_usec;
+    int64_t slot = (nowUs - PING_PHASE_SEC * 1000000LL - PING_OFFSET_US) / (PING_INTERVAL_SEC * 1000000LL);
     if (lastPingSlot < 0) {
       lastPingSlot = slot; // ピアが上がった直後・同期した直後は、今の枠を記録するだけ
     } else if (slot != lastPingSlot) {
@@ -258,6 +275,14 @@ size_t earlyAckNext = 0;
 
 std::atomic<uint32_t> lastHealthyMs{0};
 
+// statusとerrorの送信待ち(1件ずつ。新しいものが来たら上書きする)
+constexpr size_t STATUS_MAX = 768;
+constexpr size_t ERROR_MAX = 192;
+char pendingStatus[STATUS_MAX];
+char pendingError[ERROR_MAX];
+bool statusPending = false;
+bool errorPending = false;
+
 // 以下、stateMuxを取ってから呼ぶ
 void removeInflightLocked(size_t i) {
   for (size_t j = i + 1; j < inflightCount; j++) inflight[j - 1] = inflight[j];
@@ -308,6 +333,8 @@ void setupMqtt() {
   uri = std::string("mqtt://") + mqtt_broker_tunnel_ip + ":" + std::to_string(mqtt_broker_port);
   clientId = std::string("freq-esp32-") + device_id;
   mqttTopic = std::string(mqtt_topic_prefix) + device_id; // 例: power/freq/kyoto-esp32
+  statusTopic = mqttTopic + "/status";
+  errorTopic = mqttTopic + "/error";
 
   esp_mqtt_client_config_t config = {};
   config.broker.address.uri = uri.c_str();
@@ -330,6 +357,30 @@ void forceMqttReconnect() {
   if (mqttStarted && mqttConnected) {
     esp_mqtt_client_disconnect(mqttClient);
   }
+}
+
+// 送信待ちのstatus/errorを1件積む(QoS1)。積めたら送信待ちを消す
+void sendPendingAux(const std::string &topic, const char *buf, size_t bufSize, bool *pending, bool retain) {
+  static char copy[STATUS_MAX];
+  portENTER_CRITICAL(&stateMux);
+  const bool have = *pending;
+  if (have) {
+    memcpy(copy, buf, bufSize);
+  }
+  portEXIT_CRITICAL(&stateMux);
+  if (!have) {
+    return;
+  }
+  const int len = (int)strnlen(copy, bufSize);
+  if (esp_mqtt_client_enqueue(mqttClient, topic.c_str(), copy, len, 1, retain ? 1 : 0, true) < 0) {
+    return;
+  }
+  portENTER_CRITICAL(&stateMux);
+  // 積んでいる間に新しいものが来ていたら、それは次の周期に送る
+  if (strncmp(copy, buf, bufSize) == 0) {
+    *pending = false;
+  }
+  portEXIT_CRITICAL(&stateMux);
 }
 
 void drainSampleQueue() {
@@ -368,7 +419,7 @@ void drainSampleQueue() {
     lastHealthyMs = now;
   }
 
-  if (!connected) {
+  if (!connected || !inSendPhase()) {
     return;
   }
 
@@ -412,6 +463,10 @@ void drainSampleQueue() {
     nextSendSeq = e.seq + 1;
     portEXIT_CRITICAL(&stateMux);
   }
+
+  // errorとstatusは値の後に送る。積めなければ次の周期で再試行する
+  sendPendingAux(errorTopic, pendingError, sizeof(pendingError), &errorPending, false);
+  sendPendingAux(statusTopic, pendingStatus, sizeof(pendingStatus), &statusPending, true);
 }
 
 void uplinkLoopOnce() {
@@ -486,6 +541,20 @@ void mqttUplinkStart() {
 void mqttUplinkPush(uint32_t freqX10000, time_t ts) {
   portENTER_CRITICAL(&stateMux);
   sampleQueue.push(freqX10000, ts);
+  portEXIT_CRITICAL(&stateMux);
+}
+
+void mqttUplinkPushStatus(const char *json) {
+  portENTER_CRITICAL(&stateMux);
+  strlcpy(pendingStatus, json, sizeof(pendingStatus));
+  statusPending = true;
+  portEXIT_CRITICAL(&stateMux);
+}
+
+void mqttUplinkPushError(const char *json) {
+  portENTER_CRITICAL(&stateMux);
+  strlcpy(pendingError, json, sizeof(pendingError));
+  errorPending = true;
   portEXIT_CRITICAL(&stateMux);
 }
 
