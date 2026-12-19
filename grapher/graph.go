@@ -22,18 +22,7 @@ func plotMatrix(matrix model.Matrix, loc *time.Location, updatedAt time.Time, pa
 	p.Add(hplot.HLine(0, nil, nil))
 	p.Title.Text = "Power Frequency Differences(10mins median) at " + updatedAt.Format("Monday, 2 January, 2006 3:04 PM")
 
-	p.X.Tick.Marker = plot.TickerFunc(func(min, max float64) []plot.Tick {
-		ticks := []plot.Tick{}
-		step := time.Hour * 2
-		tf := func(i float64) time.Time { return time.Unix(int64(i), 0).In(loc) }
-		tmin := tf(min)
-		tmax := tf(max)
-		tmin = time.Date(tmin.Year(), tmin.Month(), tmin.Day(), tmin.Hour(), 0, 0, 0, tmin.Location())
-		for i := tmin; !tmax.Before(i); i = i.Add(step) {
-			ticks = append(ticks, plot.Tick{Value: float64(i.Unix()), Label: i.Format("2006-01-02\n15:04 -0700")})
-		}
-		return ticks
-	})
+	p.X.Tick.Marker = plot.TickerFunc(xTicks(loc))
 
 	/*
 		p.X.Tick.Marker = plot.TimeTicks{
@@ -86,6 +75,60 @@ func plotMatrix(matrix model.Matrix, loc *time.Location, updatedAt time.Time, pa
 	}
 
 	return p, nil
+}
+
+// xTickSteps are the X tick intervals to choose from. Those under a day divide
+// a day evenly, so ticks counted from midnight land on the same clock times
+// every day.
+var xTickSteps = []time.Duration{
+	10 * time.Minute, 15 * time.Minute, 30 * time.Minute,
+	time.Hour, 2 * time.Hour, 3 * time.Hour, 6 * time.Hour, 12 * time.Hour,
+	24 * time.Hour, 48 * time.Hour, 7 * 24 * time.Hour,
+}
+
+// maxXTicks is the most X ticks the graph should get; the labels are two
+// lines wide and start to overlap beyond this on a 16-inch graph.
+const maxXTicks = 12
+
+// xTickStep picks the finest interval from xTickSteps that keeps span within
+// maxXTicks intervals, or whole weeks for spans past the table.
+func xTickStep(span time.Duration) time.Duration {
+	for _, s := range xTickSteps {
+		if span/s <= maxXTicks {
+			return s
+		}
+	}
+	week := 7 * 24 * time.Hour
+	weeks := (span/week + maxXTicks - 1) / maxXTicks
+	return weeks * week
+}
+
+// xTicks returns a ticker that puts ticks at multiples of xTickStep counted
+// from local midnight of the first day, so a 2-hour step always lands on even
+// hours.
+func xTicks(loc *time.Location) func(min, max float64) []plot.Tick {
+	return func(min, max float64) []plot.Tick {
+		ticks := []plot.Tick{}
+		if math.IsNaN(min) || math.IsNaN(max) || math.IsInf(min, 0) || math.IsInf(max, 0) || min > max {
+			return ticks
+		}
+		tmin := time.Unix(int64(math.Ceil(min)), 0).In(loc)
+		tmax := time.Unix(int64(math.Floor(max)), 0).In(loc)
+		step := xTickStep(tmax.Sub(tmin))
+		next := func(t time.Time) time.Time {
+			if step%(24*time.Hour) == 0 {
+				return t.AddDate(0, 0, int(step/(24*time.Hour)))
+			}
+			return t.Add(step)
+		}
+		for t := time.Date(tmin.Year(), tmin.Month(), tmin.Day(), 0, 0, 0, 0, loc); !t.After(tmax); t = next(t) {
+			if t.Before(tmin) {
+				continue
+			}
+			ticks = append(ticks, plot.Tick{Value: float64(t.Unix()), Label: t.Format("2006-01-02\n15:04 -0700")})
+		}
+		return ticks
+	}
 }
 
 // minYTickStep is the finest Y tick step. Labels have 4 decimals, so a finer
