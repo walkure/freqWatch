@@ -23,6 +23,7 @@ var graphConfigPath = flag.String("graphConfig", "graph.json", "graph config fil
 var sampleDuration = flag.Duration("sampleDuration", time.Second*30, "sampling duration")
 var graphTimePeriod = flag.Duration("graphTimePeriod", time.Hour*24, "graph time period")
 var maxPoints = flag.Int("maxPoints", 11000, "most points per series to ask for; sampleDuration is widened to stay within it (Prometheus refuses over 11000)")
+var queryTimeout = flag.Duration("queryTimeout", 10*time.Second, "time limit for the metrics query; long graphTimePeriod needs more")
 
 // queryStep returns step, or the shortest whole-second step that keeps
 // period within maxPoints points per series when step would ask for more.
@@ -39,10 +40,11 @@ func queryStep(period, step time.Duration, maxPoints int) time.Duration {
 }
 
 func execute() int {
-	if *sampleDuration <= 0 || *graphTimePeriod <= 0 {
-		slog.Error("sampleDuration and graphTimePeriod must be positive",
+	if *sampleDuration <= 0 || *graphTimePeriod <= 0 || *queryTimeout <= 0 {
+		slog.Error("sampleDuration, graphTimePeriod and queryTimeout must be positive",
 			slog.Duration("sampleDuration", *sampleDuration),
-			slog.Duration("graphTimePeriod", *graphTimePeriod))
+			slog.Duration("graphTimePeriod", *graphTimePeriod),
+			slog.Duration("queryTimeout", *queryTimeout))
 		return -1
 	}
 	step := queryStep(*graphTimePeriod, *sampleDuration, *maxPoints)
@@ -59,7 +61,7 @@ func execute() int {
 		return -1
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), *queryTimeout)
 	defer cancel()
 
 	conf, err := os.ReadFile(*graphConfigPath)
