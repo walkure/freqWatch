@@ -496,7 +496,7 @@ bool mqttUplinkPushCh32vBoot(time_t seenAt, uint32_t clockHz, uint32_t icf, uint
 }
 
 void mqttUplinkPushStatus(const MqttUplinkStatus &st) {
-  StaticJsonDocument<768> doc; // 21項目。ESP8266では1項目16バイト(キーと文字列はポインタで持つ)
+  StaticJsonDocument<768> doc; // 34項目。ESP8266では1項目16バイト(キーと文字列はポインタで持つ)
   doc["t"] = (uint32_t)time(nullptr);
   doc["up"] = st.uptimeSec;
   doc["frames"] = st.frames;
@@ -520,7 +520,20 @@ void mqttUplinkPushStatus(const MqttUplinkStatus &st) {
     doc["lwd"] = st.lowWidthDutyX10000;
   }
   doc["lwx"] = st.lowWidthExcluded;
-  char payload[512]; // 全項目が10桁でも約420バイト
+  doc["tsrc"] = st.clockFromNtp ? 1 : 0;
+  doc["tdif"] = st.clockDiffUs;
+  doc["trate"] = st.clockRatePpb;
+  doc["ntpb"] = st.ntpBursts;
+  doc["ntpf"] = st.ntpFailed;
+  doc["ntpn"] = st.ntpAccepted;
+  doc["ntpx"] = st.ntpRejected;
+  doc["ntpl"] = st.ntpSlow;
+  doc["ntprs"] = st.ntpRestarts;
+  doc["ntpd"] = st.ntpDelayUs;
+  doc["ntps"] = st.ntpSysErrUs;
+  doc["ntpe"] = st.ntpResidUs;
+  doc["tset"] = st.clockSets;
+  char payload[768]; // 全項目が10桁でも約670バイト
   size_t len = serializeJson(doc, payload, sizeof(payload));
   mqttClient.publish(mqttStatusTopicStr.c_str(), 1, true, payload, len);
 }

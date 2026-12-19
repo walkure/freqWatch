@@ -291,6 +291,10 @@ const FreqWindowStats &freqLinkWindowStats() {
   return s_windower.stats();
 }
 
+bool freqLinkMapping(int64_t *minOffUs, uint32_t *epoch) {
+  return s_windower.mapping(minOffUs, epoch);
+}
+
 float freqLinkRead() {
   if (s_lastFreqMs == 0) {
     return NAN; // まだ一度も1秒の値を出していない

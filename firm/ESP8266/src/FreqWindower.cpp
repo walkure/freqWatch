@@ -25,7 +25,7 @@ int64_t absI64(int64_t v) {
 } // namespace
 
 FreqWindower::FreqWindower(uint32_t boundaryFitK)
-    : fitK_(boundaryFitK), tickHz_(TICK_HZ_DEFAULT), boot_(0), haveLastTs_(false), lastTs32_(0), ts64_(0), offs_(), offsCount_(0), offsHead_(0),
+    : fitK_(boundaryFitK), tickHz_(TICK_HZ_DEFAULT), boot_(0), haveLastTs_(false), lastTs32_(0), ts64_(0), offs_(), offsCount_(0), offsHead_(0), minOff_(0), mapEpoch_(0),
       reps_(), head_(0), count_(0), haveNextSec_(false), nextSec_(0), havePrevBound_(false), prevBound_(), prevBoundFit_(0), stats_() {}
 
 void FreqWindower::onBoot(uint32_t tickHz) {
@@ -33,6 +33,7 @@ void FreqWindower::onBoot(uint32_t tickHz) {
   haveLastTs_ = false;
   offsCount_ = 0;
   offsHead_ = 0;
+  mapEpoch_++;
   if (tickHz != 0) {
     tickHz_ = tickHz;
   }
@@ -74,6 +75,7 @@ void FreqWindower::add(uint32_t seg, uint32_t n, uint32_t ts, int64_t arrivalUs)
     if (x < m - OFFSET_RESET_BELOW_US || x > m + OFFSET_RESET_ABOVE_US) {
       offsCount_ = 0;
       offsHead_ = 0;
+      mapEpoch_++;
       stats_.offsetReset++;
     }
   }
@@ -87,6 +89,7 @@ void FreqWindower::add(uint32_t seg, uint32_t n, uint32_t ts, int64_t arrivalUs)
   for (size_t i = 1; i < offsCount_; i++) {
     if (offs_[i] < minOff) minOff = offs_[i];
   }
+  minOff_ = minOff;
 
   if (count_ == MAX_REPORTS) {
     popFront();

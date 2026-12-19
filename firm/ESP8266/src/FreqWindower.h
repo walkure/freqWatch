@@ -80,6 +80,15 @@ public:
   uint32_t tickHz() const { return tickHz_; }
   size_t pendingReports() const { return count_; }
 
+  // 今の対応づけ: *minOffUs = 単調な時計 − ts/tick の直近の最小値、*epoch = 対応づけをやり直した回数
+  // (CH32V003の再起動・tsの飛びで増える)。まだ報告が無ければfalse。TimeDisciplineがTCXOの時間軸に使う
+  bool mapping(int64_t *minOffUs, uint32_t *epoch) const {
+    if (offsCount_ == 0) return false;
+    *minOffUs = minOff_;
+    *epoch = mapEpoch_;
+    return true;
+  }
+
 private:
   struct Rep {
     uint32_t boot;
@@ -116,6 +125,8 @@ private:
   int64_t offs_[OFFSET_WINDOW];
   size_t  offsCount_;
   size_t  offsHead_;
+  int64_t  minOff_;   // offs_の最小値(最後のadd()の時点)
+  uint32_t mapEpoch_; // 対応づけをやり直した回数
 
   Rep    reps_[MAX_REPORTS];
   size_t head_;

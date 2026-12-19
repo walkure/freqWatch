@@ -45,6 +45,9 @@ void freqLinkRebase(int64_t offsetUs);
 // 1秒の区切りの統計(出した秒、出さなかった理由ごとの秒数)
 const FreqWindowStats &freqLinkWindowStats();
 
+// 報告の時刻の対応づけ(FreqWindower::mapping())。NtpClockがTCXOの時間軸に使う。まだ報告が無ければfalse
+bool freqLinkMapping(int64_t *minOffUs, uint32_t *epoch);
+
 // 直近に出した1秒の値の周波数[Hz]を返す。一定時間(FREQLINK_STALE_MS)以内に出していなければNaN。
 // LCD表示・/metrics等、floatで十分な用途向け。有効性判定(NaN/isfinite)もこちらを使うこと。
 // MQTTへはfreqLinkEmitSeconds()の固定小数点値をそのまま送る(floatを経由しない)。

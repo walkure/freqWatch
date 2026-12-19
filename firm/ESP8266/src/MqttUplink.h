@@ -96,6 +96,20 @@ struct MqttUplinkStatus {
   uint32_t lowWidthMaxUs;  // lwmax:  最大[µs]
   uint32_t lowWidthDutyX10000; // lwd: 平均÷周期×10000(周波数によらず比べるための割合)。周波数不明なら0
   uint32_t lowWidthExcluded;   // lwx:  幅を測れなかった周期の累計(ESP8266起動以降)
+  // 1秒の区切りに使う時刻(NtpClock.h、DEVLOG.md 12節)
+  bool     clockFromNtp;   // tsrc:  1ならTCXOの当てはめの時刻、0ならシステムの時計(当てはめがまだ無い)
+  int32_t  clockDiffUs;    // tdif:  TCXOの当てはめの時刻 − システムの時計[µs](合わせ直すまでの水晶のずれ)
+  int32_t  clockRatePpb;   // trate: TCXOに対する実時刻の進みの差[ppb]
+  uint32_t ntpBursts;      // ntpb:  問い合わせた回数(4回で1回)
+  uint32_t ntpFailed;      // ntpf:  応答が1つも使えなかった回数
+  uint32_t ntpAccepted;    // ntpn:  当てはめに使った測定
+  uint32_t ntpRejected;    // ntpx:  当てはめから外れて捨てた測定
+  uint32_t ntpSlow;        // ntpl:  往復が直近の最短より長くて使わなかった測定
+  uint32_t ntpRestarts;    // ntprs: 続けて外れたので始め直した回数
+  int32_t  ntpDelayUs;     // ntpd:  最後に測った測定の往復の遅れ[µs]
+  int32_t  ntpSysErrUs;    // ntps:  そのときのシステムの時計 − 測った実時刻[µs](前に合わせてから水晶でずれた分)
+  int32_t  ntpResidUs;     // ntpe:  最後に使った測定の、使う前の当てはめからの外れ[µs]
+  uint32_t clockSets;      // tset:  システムの時計をsettimeofday()で合わせた回数
 };
 
 // 定期的に(load()から1分おきに)呼ぶ。QoS1・retain=trueでpublishする(購読開始直後でも

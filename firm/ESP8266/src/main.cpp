@@ -8,6 +8,7 @@
 
 #include "FreqLink.h"
 #include "MqttUplink.h"
+#include "NtpClock.h"
 #include "UartTap.h"
 
 constexpr uint8_t I2C_SCL = 14;
@@ -38,19 +39,43 @@ void pushSample(int64_t t, uint32_t freqX10000, void *) {
 }
 
 // loop()から毎回呼ぶ。NTP同期を初めて検知したら仮の秒を実時刻へ移し、決められる秒の値を送信キューへ積む。
+// 同期した後は、1秒の区切りにTCXOの当てはめの時刻(NtpClock、CH32V003のTCXOで進む)を使う。
+// システムの時計(gettimeofday())はESP8266の水晶で進む(合わせ直すまでに数msずれる)。以前はlwIPのSNTPで
+// 合わせたシステムの時計で区切っていて、窓がPC817基板より平均41ms遅れていた(DEVLOG.md 12節)。
+// 当てはめがまだ無い間、またはシステムの時計と CLOCK_SANITY_US 以上違う間はシステムの時計のまま。
+constexpr int64_t CLOCK_SANITY_US = 1000000;
+bool    clockFromNtp = false; // 今の区切りがTCXOの当てはめの時刻か(status・シリアル用)
+int64_t clockDiffUs = 0;      // TCXOの当てはめの時刻 − システムの時計
+
 void emitSeconds() {
   static bool synced = false;
   int64_t offsetUs = 0;
   int64_t realNowUs;
+  int64_t  minOff;
+  uint32_t mapEpoch;
+  if (freqLinkMapping(&minOff, &mapEpoch)) {
+    ntpClockObserveMapping(mapEpoch, minOff, (int64_t)micros64());
+  }
   if (epochValid(time(NULL))) {
     struct timeval tv;
     gettimeofday(&tv, nullptr);
     realNowUs = (int64_t)tv.tv_sec * 1000000LL + tv.tv_usec;
-    offsetUs = realNowUs - (int64_t)micros64();
+    const int64_t mono = (int64_t)micros64();
+    offsetUs = realNowUs - mono;
     if (!synced) {
       synced = true;
       mqttUplinkResolveProvisional(offsetUs, (time_t)(realNowUs / 1000000LL));
       freqLinkRebase(offsetUs);
+    }
+    int64_t theta;
+    clockFromNtp = false;
+    if (ntpClockMonoToReal(mono, &theta)) {
+      clockDiffUs = theta - offsetUs;
+      if (clockDiffUs > -CLOCK_SANITY_US && clockDiffUs < CLOCK_SANITY_US) {
+        clockFromNtp = true;
+        offsetUs = theta;
+        realNowUs = mono + theta;
+      }
     }
   } else {
     realNowUs = (int64_t)micros64();
@@ -114,6 +139,20 @@ void load(time_t now){
   Serial.print(ESP.getFreeHeap());
   Serial.print(F(" q="));
   Serial.print(mqttUplinkQueueLength());
+  // tsrc=1なら1秒の区切りはTCXOの当てはめの時刻、tdif=その時刻−システムの時計[µs]、ntpN/ntpX/ntpL=使った/外れて捨てた/往復が長くて使わなかった測定、ntpD=往復[µs]
+  NtpClockStats ns = ntpClockStats();
+  Serial.print(F(" tsrc="));
+  Serial.print(clockFromNtp ? 1 : 0);
+  Serial.print(F(" tdif="));
+  Serial.print((int32_t)clockDiffUs);
+  Serial.print(F(" ntpN="));
+  Serial.print(ns.accepted);
+  Serial.print(F(" ntpX="));
+  Serial.print(ns.rejected);
+  Serial.print(F(" ntpL="));
+  Serial.print(ns.slow);
+  Serial.print(F(" ntpD="));
+  Serial.print(ns.lastDelayUs);
   Serial.print(F(" f="));
   Serial.println(afreq, 4);
   metricsFreq = afreq;
@@ -186,6 +225,20 @@ void load(time_t now){
         }
       }
       st.lowWidthExcluded = freqLinkLowWidthExcludedTotal();
+      NtpClockStats ns = ntpClockStats();
+      st.clockFromNtp = clockFromNtp;
+      st.clockDiffUs = (int32_t)clockDiffUs;
+      st.clockRatePpb = ns.rateppb;
+      st.ntpBursts = ns.bursts;
+      st.ntpFailed = ns.failed;
+      st.ntpAccepted = ns.accepted;
+      st.ntpRejected = ns.rejected;
+      st.ntpSlow = ns.slow;
+      st.ntpRestarts = ns.restarts;
+      st.ntpDelayUs = ns.lastDelayUs;
+      st.ntpSysErrUs = ns.lastSysErrUs;
+      st.clockSets = ns.clockSets;
+      st.ntpResidUs = ns.lastResidUs;
       mqttUplinkPushStatus(st);
     }
   }
@@ -303,7 +356,10 @@ void setup() {
   uartTapBegin();
   freqLinkSetLineTap(uartTapLine);
 
-  configTime(9*3600, 0, "ntp.jst.mfeed.ad.jp", "ntp.nict.jp", "time.google.com");
+  // 時刻は自前のNTPで合わせる(NtpClock.h。lwIPのSNTP・configTime()は往復の遅れを補正せず、WiFiの省電力で
+  // 受信が待たされた分だけ合わせるたびに十数〜数十ms遅れたので使わない。DEVLOG.md 12節)。
+  // configTime()でしていたタイムゾーンの設定も無くなるが、localtime()を使う所は無い。
+  ntpClockBegin();
 
   Serial.println(F("WiFi setting up"));
   static auto disconnectedHandler = WiFi.onStationModeDisconnected(onWifiDisconnected);
@@ -322,6 +378,7 @@ void loop() {
   mqttUplinkLoop();
   freqLinkLoop();
   emitSeconds();
+  ntpClockLoop(WiFi.isConnected());
 
   // 実時刻の秒が変わったらload()を1回呼ぶ(load()のコメント参照)。NTPの補正で時刻が戻った場合は、
   // 同じ秒を2回送らないよう、戻った先の秒に追いつくまで待つ。
