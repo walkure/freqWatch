@@ -17,6 +17,9 @@ go build .
 - `-promURL` Prometheus server URL (default `http://localhost:9090/`)
 - `-graphConfig` グラフ設定ファイルの場所 (default "graph.json")
 - `-graphPath` 吐き出すグラフファイルの場所 (default "graph.png")
+- `-graphTimePeriod` グラフに描く期間 (default `24h`)。X軸の目盛り間隔は期間に合わせて10分〜1週間から選びます。
+- `-sampleDuration` メトリクスを取る間隔 (default `30s`)。
+- `-maxPoints` 1系列あたりに取る点数の上限 (default `11000`)。`graphTimePeriod ÷ sampleDuration` がこれを超えるときは、上限に収まるまで`sampleDuration`を秒単位で自動的に広げます(広げたときはログに出します)。Prometheusは11000点を超えるクエリを受け付けません(VictoriaMetricsの既定の上限は30000点)。
 
 ### グラフ設定ファイル
 

@@ -22,9 +22,37 @@ var resultPath = flag.String("graphPath", "graph.png", "result file path")
 var graphConfigPath = flag.String("graphConfig", "graph.json", "graph config file path")
 var sampleDuration = flag.Duration("sampleDuration", time.Second*30, "sampling duration")
 var graphTimePeriod = flag.Duration("graphTimePeriod", time.Hour*24, "graph time period")
+var maxPoints = flag.Int("maxPoints", 11000, "most points per series to ask for; sampleDuration is widened to stay within it (Prometheus refuses over 11000)")
 
+// queryStep returns step, or the shortest whole-second step that keeps
+// period within maxPoints points per series when step would ask for more.
+func queryStep(period, step time.Duration, maxPoints int) time.Duration {
+	if maxPoints < 2 {
+		maxPoints = 2
+	}
+	intervals := time.Duration(maxPoints - 1)
+	if period/step <= intervals {
+		return step
+	}
+	need := (period + intervals - 1) / intervals
+	return (need + time.Second - 1) / time.Second * time.Second
+}
 
 func execute() int {
+	if *sampleDuration <= 0 || *graphTimePeriod <= 0 {
+		slog.Error("sampleDuration and graphTimePeriod must be positive",
+			slog.Duration("sampleDuration", *sampleDuration),
+			slog.Duration("graphTimePeriod", *graphTimePeriod))
+		return -1
+	}
+	step := queryStep(*graphTimePeriod, *sampleDuration, *maxPoints)
+	if step != *sampleDuration {
+		slog.Info("sampleDuration widened to stay within maxPoints",
+			slog.Duration("sampleDuration", *sampleDuration),
+			slog.Duration("used", step),
+			slog.Int("maxPoints", *maxPoints))
+	}
+
 	jst, err := time.LoadLocation("Asia/Tokyo")
 	if err != nil {
 		slog.Error("faiure to load TZ", slog.Any("error", err))
@@ -49,7 +77,7 @@ func execute() int {
 	now := time.Now()
 	//now := time.Unix(1691903795, 0).In(jst)
 
-	matrix, err := getMetrics(ctx, *promURL, now, *sampleDuration, *graphTimePeriod)
+	matrix, err := getMetrics(ctx, *promURL, now, step, *graphTimePeriod)
 	if err != nil {
 		slog.Error("failure to load metrics", slog.Any("error", err))
 		return -1
