@@ -47,11 +47,19 @@ grapherで見つけた不具合と直したこと、まだ確かめていない�
 - `go vet`と`go test`(Y軸・X軸の目盛り、取得間隔、線の分け方、幅0.0001Hzで欠けと孤立点を含むデータを実際に描画するテスト)が通る。
 - 24時間分の合成データ(tokyoに3時間、kyotoに72秒の欠け)を16×5インチで描いて目で見た。欠けで線が切れ、X軸は14:00から2時間おき、Y軸は0.005Hzおきの11本だった。凡例の60Hzの線は細いので黒っぽく見えるが、画素は(52,104,205)の青だった。
 
-### 1.8 まだ確かめていないこと
+### 1.8 本番のVictoriaMetricsで確かめたこと(12/19 23:49〜23:52)
 
-- 本物のPrometheus/VictoriaMetricsに`quantile by (place) (...)`を投げて、今までと同じ線になるか。PromQLとしてはどちらも受け付けるはず。
-- サーバーの`/usr/local/bin/freq-grapher`は入れ替えていない。リポジトリの`grapher.exe`(2023-09ビルド、.gitignore対象)も古いまま。
+- 本番は本番のサーバーのVictoriaMetrics(`localhost:8428`)で、`freqgraph.timer`が`-sampleDuration=1m`で動かしている(既定の30秒ではない)。
+- 直近24時間・1分間隔で、旧クエリ`median_over_time(power_freq[10m])`と新クエリ`quantile by (place) (0.5, ...)`を投げ比べた。どちらも1系列1441点で、タイムスタンプも値も完全に一致した(差は0)。旧クエリの系列には`__name__`・`instance`・`job`も付いていたが、新クエリは`place`だけになる。
+- 新しいバイナリ(linux/amd64)を`/tmp`に置き、本番と同じ設定ファイル・`-sampleDuration=1m`で24時間・7日・30日を描いた。どれも正常に終わった。X軸は24時間で偶数時の2時間おき、7日で0時の1日おき、30日で1週間おき。30日では間隔が1分から3分56秒に広がり、Infoログが出た。
+- 本番の旧バイナリで30日を描かせると、VictoriaMetricsが`too many points ...: 43201; the maximum number of points is 30000`を返して失敗した(1.3の確認)。
+- 過去30日には`place="kyoto"`の系列しか無く、欠けも無かったので、欠けで線を切るところ(1.5)は本番データでは見ていない。`tokyo`は過去120日分さかのぼっても見つからなかった。
+- 試験で`/tmp`に置いたバイナリ・PNG・JSONは消した。本番の`/usr/local/bin/freq-grapher`と`/var/www/freqWatch/freqgraph.png`には触れていない。
 
-### 1.9 メモ
+### 1.9 まだやっていないこと
+
+- サーバーの`/usr/local/bin/freq-grapher`(2023-09-20のビルド)は入れ替えていない。リポジトリの`grapher.exe`(2023-09ビルド、.gitignore対象)も古いまま。
+
+### 1.10 メモ
 
 - 作業ツリーの.go・README.mdはCRLFで、indexはLF(`core.autocrlf=input`)。Windowsの`gofmt -l`は改行の違いだけで全ファイルを挙げるので、整形の確認は差分の中身で見る。
