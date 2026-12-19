@@ -22,7 +22,10 @@ func getMetrics(ctx context.Context, url string, endAt time.Time, step, width ti
 
 	api := v1.NewAPI(client)
 
-	query := "median_over_time(power_freq[10m])"
+	// Series that differ only in scrape labels (job, instance) would otherwise
+	// be drawn as separate lines sharing one legend and color, so they are
+	// merged into one series per place.
+	query := "quantile by (place) (0.5, median_over_time(power_freq[10m]))"
 
 	result, warning, err := api.QueryRange(ctx, query, v1.Range{Start: endAt.Add(-width), End: endAt, Step: step})
 	if err != nil {
