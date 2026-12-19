@@ -44,14 +44,7 @@ func plotMatrix(matrix model.Matrix, loc *time.Location, updatedAt time.Time, pa
 		}
 	*/
 	p.Y.Label.Text = "Hz"
-	p.Y.Tick.Marker = plot.TickerFunc(func(min, max float64) []plot.Tick {
-		ticks := []plot.Tick{}
-		step := math.Round(((max-min)/10)*1000) / 1000
-		for i := min; i <= max; i += step {
-			ticks = append(ticks, plot.Tick{Value: i, Label: fmt.Sprintf("%+.4f", i)})
-		}
-		return ticks
-	})
+	p.Y.Tick.Marker = plot.TickerFunc(yTicks)
 
 	for _, sample := range matrix {
 
@@ -93,4 +86,44 @@ func plotMatrix(matrix model.Matrix, loc *time.Location, updatedAt time.Time, pa
 	}
 
 	return p, nil
+}
+
+// minYTickStep is the finest Y tick step. Labels have 4 decimals, so a finer
+// step would print the same label twice.
+const minYTickStep = 0.0001
+
+// yTicks puts about 10 ticks on round values (1, 2 or 5 times a power of 10)
+// between min and max. The step never drops below minYTickStep, so a flat or
+// very narrow range still ends the loop.
+func yTicks(min, max float64) []plot.Tick {
+	ticks := []plot.Tick{}
+	if math.IsNaN(min) || math.IsNaN(max) || math.IsInf(min, 0) || math.IsInf(max, 0) || min > max {
+		return ticks
+	}
+	step := niceStep((max - min) / 10)
+	for k := math.Ceil(min / step); k*step <= max+step*1e-9; k++ {
+		v := k * step
+		if v == 0 {
+			v = 0 // turn -0 into +0 so the label reads "+0.0000"
+		}
+		ticks = append(ticks, plot.Tick{Value: v, Label: fmt.Sprintf("%+.4f", v)})
+	}
+	return ticks
+}
+
+// niceStep returns a step of 1, 2 or 5 times a power of 10 near raw: the
+// smallest one that is at least 0.7*raw, so a range split by raw*10 gets
+// about 7 to 15 ticks. It is never below minYTickStep.
+func niceStep(raw float64) float64 {
+	target := raw * 0.7
+	if !(target > minYTickStep) { // also catches NaN
+		return minYTickStep
+	}
+	mag := math.Pow(10, math.Floor(math.Log10(target)))
+	for _, m := range []float64{1, 2, 5} {
+		if s := m * mag; s >= target*(1-1e-9) {
+			return s
+		}
+	}
+	return 10 * mag
 }
