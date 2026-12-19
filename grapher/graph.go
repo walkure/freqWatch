@@ -11,9 +11,10 @@ import (
 	"gonum.org/v1/plot"
 	"gonum.org/v1/plot/plotter"
 	"gonum.org/v1/plot/vg"
+	"gonum.org/v1/plot/vg/draw"
 )
 
-func plotMatrix(matrix model.Matrix, loc *time.Location, updatedAt time.Time, params GraphConfig) (*plot.Plot, error) {
+func plotMatrix(matrix model.Matrix, loc *time.Location, updatedAt time.Time, step time.Duration, params GraphConfig) (*plot.Plot, error) {
 
 	plotter.DefaultLineStyle.Width = vg.Points(0.7)
 	p := plot.New()
@@ -64,17 +65,60 @@ func plotMatrix(matrix model.Matrix, loc *time.Location, updatedAt time.Time, pa
 			pts[i].Y = float64(v.Value) - graphParams.Origin
 		}
 
-		line, _, err := plotter.NewLinePoints(pts)
-		if err != nil {
-			return nil, fmt.Errorf("error creating line: %w", err)
+		// A missing point means no sample within the 10 minutes before it, so
+		// the line is cut there instead of bridging the gap.
+		for _, seg := range splitAtGaps(pts, 1.5*step.Seconds()) {
+			if len(seg) == 1 {
+				// a lone point has no line to draw; mark it with a dot
+				dot, err := plotter.NewScatter(seg)
+				if err != nil {
+					return nil, fmt.Errorf("error creating point: %w", err)
+				}
+				dot.GlyphStyle.Color = graphParams.Color
+				dot.GlyphStyle.Shape = draw.CircleGlyph{}
+				dot.GlyphStyle.Radius = vg.Points(1)
+				p.Add(dot)
+				continue
+			}
+			line, err := plotter.NewLine(seg)
+			if err != nil {
+				return nil, fmt.Errorf("error creating line: %w", err)
+			}
+			line.Color = graphParams.Color
+			p.Add(line)
 		}
-		line.Color = graphParams.Color
-		//line.LineStyle.Width = vg.Points(0.6)
-		p.Add(line)
-		p.Legend.Add(graphParams.Legend, line)
+		legendLine := &plotter.Line{LineStyle: plotter.DefaultLineStyle}
+		legendLine.Color = graphParams.Color
+		p.Legend.Add(graphParams.Legend, legendLine)
 	}
 
 	return p, nil
+}
+
+// splitAtGaps splits pts, sorted by X, into runs whose neighbours are at most
+// maxGap apart. Points with a NaN or infinite Y are dropped and also end a run,
+// since plotter.NewLine refuses them.
+func splitAtGaps(pts plotter.XYs, maxGap float64) []plotter.XYs {
+	var segs []plotter.XYs
+	var cur plotter.XYs
+	flush := func() {
+		if len(cur) > 0 {
+			segs = append(segs, cur)
+			cur = nil
+		}
+	}
+	for _, pt := range pts {
+		if math.IsNaN(pt.Y) || math.IsInf(pt.Y, 0) {
+			flush()
+			continue
+		}
+		if len(cur) > 0 && pt.X-cur[len(cur)-1].X > maxGap {
+			flush()
+		}
+		cur = append(cur, pt)
+	}
+	flush()
+	return segs
 }
 
 // xTickSteps are the X tick intervals to choose from. Those under a day divide

@@ -83,7 +83,7 @@ func execute() int {
 		return -1
 	}
 
-	p, err := plotMatrix(matrix, jst, now, params)
+	p, err := plotMatrix(matrix, jst, now, step, params)
 	if err != nil {
 		slog.Error("failure to plot metrics", slog.Any("error", err))
 		return -1

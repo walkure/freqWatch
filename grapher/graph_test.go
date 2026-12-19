@@ -1,10 +1,15 @@
 package main
 
 import (
+	"fmt"
 	"math"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/prometheus/common/model"
+	"gonum.org/v1/plot/plotter"
+	"gonum.org/v1/plot/vg"
 )
 
 func TestYTicksNarrowRangeEnds(t *testing.T) {
@@ -115,5 +120,50 @@ func TestXTickStep(t *testing.T) {
 		if got := xTickStep(span); got != want {
 			t.Errorf("xTickStep(%v) = %v, want %v", span, got, want)
 		}
+	}
+}
+
+func TestSplitAtGaps(t *testing.T) {
+	nan := math.NaN()
+	pts := plotter.XYs{{X: 0, Y: 1}, {X: 30, Y: 2}, {X: 60, Y: 3}, {X: 300, Y: 4}, {X: 330, Y: nan}, {X: 360, Y: 6}, {X: 390, Y: 7}}
+	segs := splitAtGaps(pts, 45)
+	var got [][]float64
+	for _, s := range segs {
+		var ys []float64
+		for _, p := range s {
+			ys = append(ys, p.Y)
+		}
+		got = append(got, ys)
+	}
+	want := [][]float64{{1, 2, 3}, {4}, {6, 7}}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	if segs := splitAtGaps(nil, 45); len(segs) != 0 {
+		t.Errorf("empty input: got %v", segs)
+	}
+}
+
+func TestPlotMatrixWithGapsAndNarrowRange(t *testing.T) {
+	// Two points 0.0001Hz apart hung the old Y ticker; a gap and a lone point
+	// must not fail either. Drawing to a canvas runs the tickers.
+	base := model.Time(1_766_000_000_000)
+	matrix := model.Matrix{
+		&model.SampleStream{
+			Metric: model.Metric{"place": "kyoto"},
+			Values: []model.SamplePair{
+				{Timestamp: base, Value: 60.0100},
+				{Timestamp: base.Add(30 * time.Second), Value: 60.0101},
+				{Timestamp: base.Add(30 * time.Minute), Value: 60.0100},
+			},
+		},
+	}
+	params := GraphConfig{"kyoto": {Legend: "60Hz", Origin: 60, Color: "#235BC8"}}
+	p, err := plotMatrix(matrix, testJST, base.Time(), 30*time.Second, params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.WriterTo(4*vg.Inch, 2*vg.Inch, "png"); err != nil {
+		t.Fatal(err)
 	}
 }
