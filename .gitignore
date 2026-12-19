@@ -22,3 +22,6 @@ freqWatch
 go.work
 
 .vscode
+
+# clangd等の補完用(PlatformIOの compiledb が書き出す。ローカルのパスが入る)
+compile_commands.json
