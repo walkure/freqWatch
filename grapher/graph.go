@@ -20,7 +20,7 @@ func plotMatrix(matrix model.Matrix, loc *time.Location, updatedAt time.Time, pa
 
 	p.Add(plotter.NewGrid())
 	p.Add(hplot.HLine(0, nil, nil))
-	p.Title.Text = "Power Frequency Differences(10mins median) at " + updatedAt.Format("Monday, 2 January, 2006 3:04 PM")
+	p.Title.Text = "Power Frequency Differences(10mins median) at " + updatedAt.In(loc).Format("Monday, 2 January, 2006 3:04 PM")
 
 	p.X.Tick.Marker = plot.TickerFunc(xTicks(loc))
 
