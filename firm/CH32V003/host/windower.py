@@ -3,8 +3,12 @@
 - 報告の ts(CH32V003のTIM2タイムスタンプ)をホストの単調時計に対応づける。報告が届くたびに
   「届いた時刻 − ts/tick」を求め、直近 OFFSET_WINDOW 件の最小値(受信の遅れが一番小さかった報告)に合わせる。
   報告の推定時刻 = ts/tick + その最小値。推定時刻は届いた時点で決め、後から計算し直さない。
-- 実時刻の各秒 N について、推定時刻が N に一番近い報告(±0.5秒以内)を区切りにする。
+- 実時刻の各秒 N について、推定時刻が N に一番近い報告(±0.5秒以内)を区切りの報告にする。
   前の秒の区切りから今回の区切りまでを t=N の値にする。同じ区間(seg)でなければ値は出さない。
+- 区切りは、区切りの報告の前後の報告に当てはめた直線(下)の上で、ちょうど実時刻 N の位置にとる(区切りの補間)。
+  周期数は 1/CYC_SCALE 周期の整数で持つ。報告は約0.1秒ごとなので、補間しないと窓は [N−1, N] から最大±0.05秒
+  (50Hzで±0.06秒)ずれ、周波数が60Hzのすぐ近くに留まるとそのずれが同じ向きに続く(2026-12-19、
+  ../../ESP8266/DEVLOG.md §13)。interpolate=False なら区切りの報告の位置で区切る(以前の方式)。
 - 区切りの時刻は、区切りの報告の ts そのものではなく、その前後 BOUNDARY_FIT_K 件(同じ区間)の報告の (n, ts) に
   最小二乗で直線を当てはめ、区切りの n での値を使う(区切りの当てはめ)。区切りの報告1件のエッジが波形の乱れで
   ずれても、その分が 1/(2k+1) 前後に薄まる。2026-12-10の60Hzの1日分で、2枚の基板の差の標準偏差が k=0 の0.00025Hzから
@@ -28,14 +32,14 @@
   見分けられる。drop_shifted_boundary=False(既定)なら数えるだけで値は出す。True なら、ずれた区切りを端に持つ
   秒(その秒と次の秒)は出さない。
 - 周波数は整数だけで計算する: f×10000 = round(Δn × tick × 10000 ÷ Δts)。当てはめた区切りの時刻は
-  ts×FIT_SCALE の整数に丸めて持ち、Δts もその単位で割る(ESP8266と同じ整数計算にするため)。
+  ts×FIT_SCALE の整数に丸めて持ち、Δts もその単位で割る(ESP8266と同じ整数計算にするため)。補間するときは
+  Δn も 1/CYC_SCALE 周期の整数。推定時刻もESP8266と同じくµsの整数で持つ。
 - NTP同期前は add() だけを呼んで溜めておき、同期してから emit() を呼べば、溜めた分も同じ規則で区切られる。
 """
 
 from __future__ import annotations
 
 import collections
-import math
 from dataclasses import dataclass
 from typing import Deque, List, Optional, Tuple
 
@@ -78,6 +82,22 @@ FIT_SCALE = 64
 # 50Hz(2026-11、コンデンサ降圧)で p99 が97tick。ノイズのパルスでずれた報告(9.4〜10ms早い)は3000tickを超える。
 # この判定が無いと、2026-11の50Hzの4.9日の記録で0.015Hz以上外れた秒が30→954、最大0.50Hzになった(../BRINGUP_LOG.md 7.16節)
 FIT_RESID_MAX_TICKS = 300
+# 区切りを補間するときの周期数の単位(1周期÷CYC_SCALE)。FIT_SCALE の倍数にする(周波数の割り算で約分するため)。
+# 2^20 なら丸めの誤差は1秒の値で約1e-6Hz。ESP8266の64bit整数で、Δ周期数×tick×10000 が約20秒分まで収まる
+CYC_SCALE = 1 << 20
+# 補間した窓の長さが1秒からこれ以上外れたら、その秒は以前の方式(区切りの報告の位置で区切る)の値を出す(wItpX)。
+# ふだんの外れは、対応づけの最小値の入れ替わり(数ms以下)と、時刻の合わせ直し(数ms)の分だけ
+WINDOW_LEN_DEV_MAX_US = 20000
+US = 1_000_000
+BOUNDARY_MAX_US = round(BOUNDARY_MAX_SEC * US)
+FINALIZE_WAIT_US = round(FINALIZE_WAIT_SEC * US)
+OFFSET_RESET_BELOW_US = round(OFFSET_RESET_BELOW_SEC * US)
+OFFSET_RESET_ABOVE_US = round(OFFSET_RESET_ABOVE_SEC * US)
+
+
+def _rdiv(a: int, b: int) -> int:
+    """a/b を四捨五入した整数(b > 0)。ESP8266の floorDiv(2a + b, 2b) と同じ"""
+    return (2 * a + b) // (2 * b)
 
 
 @dataclass(frozen=True)
@@ -86,7 +106,11 @@ class _Rep:
     seg: int
     n: int
     ts64: int
-    est: float  # 推定時刻(ホストの単調時計)
+    est_us: int  # 推定時刻(ホストの単調時計、µs)
+
+    @property
+    def est(self) -> float:
+        return self.est_us / US
 
 
 @dataclass
@@ -101,25 +125,29 @@ class WindowStats:
     bound_shift_sec: int = 0  # 端の区切りがずれていた秒(drop_shifted_boundary=Trueなら出さなかった秒、Falseなら出した秒)
     offset_reset: int = 0  # 対応づけをやり直した回数
     fit_fallback: int = 0  # 当てはめの残差が大きく、区切りの報告の ts をそのまま使った区切りの数(wFitX)
+    interp_fallback: int = 0  # 補間した窓の長さが1秒から外れ、以前の方式の値を出した秒(wItpX)
     trimmed: int = 0       # 上限を超えて捨てた報告
 
 
 class SecondWindower:
     def __init__(self, tick_hz: int = TICK_HZ_DEFAULT, drop_shifted_boundary: bool = False,
                  boundary_dev_max_ticks: int = BOUNDARY_DEV_MAX_TICKS,
-                 boundary_fit_k: int = BOUNDARY_FIT_K) -> None:
+                 boundary_fit_k: int = BOUNDARY_FIT_K, interpolate: bool = True) -> None:
         self.tick_hz = tick_hz
         self.boundary_fit_k = boundary_fit_k
+        self.interpolate = interpolate
         self.drop_shifted_boundary = drop_shifted_boundary
         self.boundary_dev_max_ticks = boundary_dev_max_ticks
         self.boot = 0
         self._last_ts32: Optional[int] = None
         self._ts64 = 0
-        self._offs: Deque[float] = collections.deque()
+        self._offs: Deque[int] = collections.deque()  # 届いた時刻 − ts/tick(µs)
         self._reps: Deque[_Rep] = collections.deque()
         self.next_sec: Optional[int] = None
         self._prev_bound: Optional[_Rep] = None
         self._prev_bound_fit = 0  # _prev_bound の当てはめた時刻(ts×FIT_SCALE)
+        self._prev_bound_pos = 0  # 補間するとき: 区切りの周期数(×CYC_SCALE)
+        self._prev_bound_its = 0  # 補間するとき: 区切りの ts×FIT_SCALE
         self._prev_bound_shifted = False
         self.stats = WindowStats()
 
@@ -143,20 +171,24 @@ class SecondWindower:
             self._ts64 += (rep.ts - self._last_ts32) & 0xFFFFFFFF
         self._last_ts32 = rep.ts
 
-        x = arrival_mono - self._ts64 / self.tick_hz
+        ts_us = self._ts_to_us(self._ts64)
+        x = round(arrival_mono * US) - ts_us
         if self._offs:
             m = min(self._offs)
-            if x < m - OFFSET_RESET_BELOW_SEC or x > m + OFFSET_RESET_ABOVE_SEC:
+            if x < m - OFFSET_RESET_BELOW_US or x > m + OFFSET_RESET_ABOVE_US:
                 self._offs.clear()
                 self.stats.offset_reset += 1
         self._offs.append(x)
         if len(self._offs) > OFFSET_WINDOW:
             self._offs.popleft()
-        est = self._ts64 / self.tick_hz + min(self._offs)
-        self._reps.append(_Rep(self.boot, rep.seg, rep.n, self._ts64, est))
+        self._reps.append(_Rep(self.boot, rep.seg, rep.n, self._ts64, ts_us + min(self._offs)))
         while len(self._reps) > MAX_REPORTS:
             self._reps.popleft()
             self.stats.trimmed += 1
+
+    def _ts_to_us(self, ts64: int) -> int:
+        """ESP8266の FreqWindower::tsToUs() と同じ丸め"""
+        return (ts64 // self.tick_hz) * US + (ts64 % self.tick_hz) * US // self.tick_hz
 
     # ------------------------------------------------------------ 出力
 
@@ -168,16 +200,23 @@ class SecondWindower:
         dts = b.ts64 - a.ts64
         return (dn * self.tick_hz * 10000 + dts // 2) // dts
 
-    def fit_ts_scaled(self, bi: int) -> Tuple[int, bool]:
-        """区切りの報告 self._reps[bi] の前後 k 件に (n, ts) の直線を最小二乗で当てはめ、b の n での ts を
-        ts×FIT_SCALE の整数(四捨五入)で返す。2つ目は当てはめを使ったか。どれかの報告の直線からの残差が
-        FIT_RESID_MAX_TICKS を超えたら、b の ts そのもの(k=0 と同じ)を返し、False にする。
-        前後 k 件が同じ区間にある前提で呼ぶ。整数だけで計算する(ESP8266と同じ計算にするため)"""
+    def _line(self, bi: int, fit: Optional[Tuple[int, int, int]]) -> Tuple[int, int]:
+        """区切りの報告 self._reps[bi] のまわりの (n, ts) の直線を、b からの相対で返す:
+        (b.n での ts − b.ts、1周期あたりの ts の増え方。どちらも ×FIT_SCALE の整数)。fit は _fit_sums() の結果。
+        当てはめを使えないとき(残差が大きい・k=0)は、b を通り、前後 k 件(k=0 なら前後1件)の報告の間隔から
+        求めた1周期の長さの中央値を傾きにする(ずれた報告が1件なら中央値は崩れない)"""
+        if fit is not None:
+            den, num_c, num_s = fit
+            return _rdiv(num_c * FIT_SCALE, den), _rdiv(num_s * FIT_SCALE, den)
+        kk = max(self.boundary_fit_k, 1)
+        seq = [self._reps[i] for i in range(bi - kk, bi + kk + 1)]
+        pers = sorted((y.ts64 - x.ts64) * FIT_SCALE // (y.n - x.n) for x, y in zip(seq, seq[1:]))
+        return 0, pers[len(pers) // 2]
+
+    def _fit_sums(self, bi: int) -> Optional[Tuple[int, int, int]]:
+        """前後 k 件の最小二乗の (den, num_c, num_s)。残差が FIT_RESID_MAX_TICKS を超えたら None"""
         b = self._reps[bi]
         k = self.boundary_fit_k
-        raw = b.ts64 * FIT_SCALE
-        if k == 0:
-            return raw, True
         cnt = 2 * k + 1
         xs = []
         ys = []
@@ -189,15 +228,39 @@ class SecondWindower:
         sy = sum(ys)
         sxx = sum(x * x for x in xs)
         sxy = sum(x * y for x, y in zip(xs, ys))
-        den = cnt * sxx - sx * sx  # n は区間の中で増えていくので den > 0
-        num_c = sy * sxx - sx * sxy  # 切片(x=0 での値) = num_c / den
-        num_s = cnt * sxy - sx * sy  # 傾き = num_s / den
+        den = cnt * sxx - sx * sx
+        num_c = sy * sxx - sx * sxy
+        num_s = cnt * sxy - sx * sy
         lim = FIT_RESID_MAX_TICKS * den
         for x, y in zip(xs, ys):
             if abs(y * den - num_c - num_s * x) > lim:
                 self.stats.fit_fallback += 1
-                return raw, False
-        return raw + (2 * num_c * FIT_SCALE + den) // (2 * den), True
+                return None
+        return den, num_c, num_s
+
+    def boundary_at(self, bi: int, fit: Optional[Tuple[int, int, int]], sec: int, off_us: int) -> Tuple[int, int]:
+        """区切りの報告 self._reps[bi] のまわりの直線の上で、実時刻 sec の位置:
+        (周期数×CYC_SCALE、ts×FIT_SCALE)。前後の報告が同じ区間にある前提で呼ぶ"""
+        b = self._reps[bi]
+        c_f, s_f = self._line(bi, fit)
+        y = _rdiv((sec * US - (b.est_us + off_us)) * self.tick_hz * FIT_SCALE, US)  # b.ts からの ts×FIT_SCALE
+        x = _rdiv((y - c_f) * CYC_SCALE, s_f)
+        return b.n * CYC_SCALE + x, b.ts64 * FIT_SCALE + y
+
+    def freq_x10000_interp(self, a: _Rep, a_pos: int, a_ts: int, b: _Rep, b_pos: int, b_ts: int) -> Optional[int]:
+        """補間した区切り(周期数×CYC_SCALE、ts×FIT_SCALE)から求めた、aからbまでの周波数"""
+        if a.boot != b.boot or a.seg != b.seg or b.n <= a.n or b_pos <= a_pos or b_ts <= a_ts:
+            return None
+        dts_f = b_ts - a_ts
+        # 窓の長さが1秒から外れていたら使わない(呼び出し側が以前の方式に戻す)。前の区切りから今の区切りまでに
+        # 時刻の対応づけが飛ぶと(CH32V003の再起動、時刻の出どころの切り替え)、2つの区切りが別々の対応づけで
+        # 決まり、窓がごく短く・長くなる。短い窓では2本の直線のわずかな食い違いが大きく効く(UartTapの記録で、
+        # 時計の飛んだ秒が2.17Hz外れた。2026-12-19)
+        if abs(dts_f * US - self.tick_hz * FIT_SCALE * US) > WINDOW_LEN_DEV_MAX_US * self.tick_hz * FIT_SCALE:
+            return None
+        dpos = b_pos - a_pos
+        dts = dts_f * (CYC_SCALE // FIT_SCALE)
+        return (dpos * self.tick_hz * 10000 + dts // 2) // dts
 
     def freq_x10000_fit(self, a: _Rep, a_fit: int, b: _Rep, b_fit: int) -> Optional[int]:
         """当てはめた区切りの時刻(ts×FIT_SCALE)から求めた、aからbまでの周波数"""
@@ -227,12 +290,13 @@ class SecondWindower:
         return x.boot == y.boot and x.seg == y.seg and x.n < y.n
 
     def _nearest(self, real_sec: int, off: float) -> Optional[int]:
-        """推定時刻が real_sec に一番近い報告の、self._reps の中の位置"""
+        """推定時刻が real_sec に一番近い報告の、self._reps の中の位置。off は秒(µsに丸めて使う)"""
+        off_us = round(off * US)
         best = None
-        best_d = BOUNDARY_MAX_SEC
+        best_d = BOUNDARY_MAX_US
         for i, r in enumerate(self._reps):
-            d = r.est + off - real_sec
-            if d > BOUNDARY_MAX_SEC:
+            d = r.est_us + off_us - real_sec * US
+            if d > BOUNDARY_MAX_US:
                 break
             if abs(d) <= best_d:
                 best, best_d = i, abs(d)
@@ -275,19 +339,22 @@ class SecondWindower:
         out: List[Tuple[int, int]] = []
         if not self._reps:
             return out
+        # 時刻はESP8266と同じくµsの整数で比べる
         off = mono_to_real
+        off_us = round(off * US)
+        now_us = round(real_now * US)
         if self.next_sec is None:
-            self.next_sec = math.ceil(self._reps[0].est + off - BOUNDARY_MAX_SEC)
-        if real_now - self.next_sec > MAX_CATCHUP_SEC:
-            self.next_sec = math.floor(real_now) - MAX_CATCHUP_SEC
+            self.next_sec = -((-(self._reps[0].est_us + off_us - BOUNDARY_MAX_US)) // US)
+        if now_us - self.next_sec * US > MAX_CATCHUP_SEC * US:
+            self.next_sec = now_us // US - MAX_CATCHUP_SEC
             self._prev_bound = None
         while self._reps:
             n = self.next_sec
-            latest = self._reps[-1].est + off
+            latest = self._reps[-1].est_us + off_us
+            timed_out = now_us > n * US + FINALIZE_WAIT_US
             # 秒Nより後の報告が来ていれば、Nに一番近い報告はもう変わらない(報告は時刻順に来る)
-            if not (latest > n or real_now > n + FINALIZE_WAIT_SEC):
+            if not (latest > n * US or timed_out):
                 break
-            timed_out = real_now > n + FINALIZE_WAIT_SEC
             bi = self._nearest(n, off)
             b = self._reps[bi] if bi is not None else None
             last_of_seg = False
@@ -306,6 +373,8 @@ class SecondWindower:
             # 後ろの報告が待ちきれずに届かなかっただけで同じ区間が続いていれば、次の秒はこの報告から数える。
             # 0のままにすると、その次の秒が「時刻0から」の長さで計算され、5.6Hzのような値が出た(テストで確認)
             b_fit = b.ts64 * FIT_SCALE if b is not None else 0
+            b_pos = b.n * CYC_SCALE if b is not None else 0
+            b_its = b_fit  # 補間した区切りの ts×FIT_SCALE(補間しない区切りでは報告の ts)
             if b is None:
                 self.stats.no_boundary += 1
             elif last_of_seg:
@@ -318,9 +387,23 @@ class SecondWindower:
                 shifted = self._boundary_shifted(bi)
                 if shifted:
                     self.stats.bound_shift += 1
-                b_fit, _ = self.fit_ts_scaled(bi)
+                fit = self._fit_sums(bi) if self.boundary_fit_k > 0 else None
+                b_fit = b.ts64 * FIT_SCALE
+                if fit is not None:
+                    b_fit += _rdiv(fit[1] * FIT_SCALE, fit[0])
+                if self.interpolate:
+                    b_pos, b_its = self.boundary_at(bi, fit, n, off_us)
                 if self._prev_bound is not None:
-                    f = self.freq_x10000_fit(self._prev_bound, self._prev_bound_fit, b, b_fit)
+                    f = None
+                    if self.interpolate:
+                        f = self.freq_x10000_interp(self._prev_bound, self._prev_bound_pos, self._prev_bound_its,
+                                                    b, b_pos, b_its)
+                        if f is None:
+                            f = self.freq_x10000_fit(self._prev_bound, self._prev_bound_fit, b, b_fit)
+                            if f is not None:
+                                self.stats.interp_fallback += 1
+                    else:
+                        f = self.freq_x10000_fit(self._prev_bound, self._prev_bound_fit, b, b_fit)
                     if f is None:
                         self.stats.seg_break += 1
                     elif not self._span_ok(self._prev_bound, bi):
@@ -336,10 +419,12 @@ class SecondWindower:
                         self.stats.emitted += 1
             self._prev_bound = b
             self._prev_bound_fit = b_fit
+            self._prev_bound_pos = b_pos
+            self._prev_bound_its = b_its
             self._prev_bound_shifted = shifted
             self.next_sec = n + 1
             # もう区切りに使わない古い報告を捨てる
-            while self._reps and self._reps[0].est + off < n - 1:
+            while self._reps and self._reps[0].est_us + off_us < (n - 1) * US:
                 self._reps.popleft()
         return out
 

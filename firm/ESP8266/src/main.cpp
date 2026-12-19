@@ -93,6 +93,7 @@ void load(time_t now){
   // wTail/wHead=区切りの報告が区間の最後・最初だったので出さなかった秒、
   // wEdge=区切りから区切りまでの長さが周期数と合わなかった(パルスがずれた・数え損ねた)ので出さなかった秒、
   // wFitX=区切りの当てはめで残差が大きく、区切りの報告のtsをそのまま使った回数、
+  // wItpX=補間した1秒の窓の長さが1秒から外れ(時刻の対応づけが飛んだ)、区切りの報告の位置で区切った秒、
   // wOffR=時刻の対応づけをやり直した回数、wTrim=溜めきれずに捨てた報告(../CH32V003/PROTOCOL.md)
   const FreqWindowStats &ws = freqLinkWindowStats();
   Serial.print(F("t="));
@@ -127,6 +128,8 @@ void load(time_t now){
   Serial.print(ws.badEdge);
   Serial.print(F(" wFitX="));
   Serial.print(ws.fitFallback);
+  Serial.print(F(" wItpX="));
+  Serial.print(ws.interpFallback);
   Serial.print(F(" wOffR="));
   Serial.print(ws.offsetReset);
   Serial.print(F(" wTrim="));

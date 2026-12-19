@@ -156,6 +156,77 @@ class WindowerTest(unittest.TestCase):
             b = w._reps[w._nearest(sec, off)]
             self.assertLess(abs(truth[(b.seg, b.n)] - sec), 0.06)
 
+    def _chirp_errors(self, interpolate, freq=60.0, chirp=0.05, every=6):
+        """周波数が一定の速さで変わるとき、出した値と真の窓 [N−1, N](推定時刻で。遅れ lat の分だけ真の時刻より後)の
+        平均周波数との差(×10000)を秒ごとに返す"""
+        lat = 0.004
+        t0 = 100.3
+        reps = make_reports(freq=freq, t0=t0, dur=40, every=every, lat=lat, jitter=0.0, chirp=chirp)
+        w = SecondWindower(interpolate=interpolate)
+        out = run(w, reps, 140)
+        self.assertGreater(len(out), 30)
+        errs = {}
+        for sec, fx in out:
+            mid = sec - 0.5 - lat  # 真の時刻での窓の中央
+            # make_reports は各周期の長さをその周期の始まりの周波数で決めるので、周波数は半周期遅れた時刻の値になる
+            errs[sec] = fx - (freq + chirp * (mid - 0.5 / freq - t0)) * 10000
+        return errs
+
+    def test_interpolated_window_is_exactly_one_second(self):
+        # 区切りを実時刻 N へ補間すれば、周波数が変わっていても窓は [N−1, N] の平均になる。
+        # 補間しないと、区切りの報告(約0.1秒ごと)の位置で窓が最大±0.05秒ずれ、0.05Hz/秒なら最大約25(0.0025Hz)外れる
+        errs = self._chirp_errors(True)
+        for sec, e in errs.items():
+            self.assertLessEqual(abs(e), 1.5, sec)  # 四捨五入の0.5と、真値の近似の分
+        old = self._chirp_errors(False)
+        self.assertGreater(max(abs(e) for e in old.values()), 10)
+
+    def test_interpolated_window_50hz(self):
+        # 50Hzでは報告が約0.12秒ごと。補間しないと窓は最大±0.06秒ずれる
+        errs = self._chirp_errors(True, freq=50.0)
+        for sec, e in errs.items():
+            self.assertLessEqual(abs(e), 1.5, sec)  # 四捨五入の0.5と、真値の近似の分
+        old = self._chirp_errors(False, freq=50.0)
+        self.assertGreater(max(abs(e) for e in old.values()), 10)
+
+    def test_interpolated_window_near_60hz_has_no_lasting_offset(self):
+        # 60.000Hzちょうどでは、報告が秒に対していつも同じ位置に来るので、補間しないと窓のずれが同じ向きに続く。
+        # 補間すれば、どの秒も真の窓の平均と合う
+        errs = self._chirp_errors(True, freq=60.0, chirp=0.002)
+        self.assertLess(max(abs(e) for e in errs.values()), 1.0)
+
+    def test_interpolation_with_fit_fallback(self):
+        # 区切りの報告の前後に大きくずれた報告が1件あって当てはめをやめても、中央値の傾きで補間して値は正しい
+        reps = make_reports(dur=20, jitter=0.0)
+        k = next(i for i, (arr, r, t) in enumerate(reps) if abs(t - 110.0) < 0.06)
+        arr, r, t = reps[k + 1]
+        reps[k + 1] = (arr, Report(r.seg, r.n, (r.ts + 1500) & 0xFFFFFFFF), t)  # 1ms遅い
+        w = SecondWindower()
+        out = dict(run(w, reps, 125))
+        self.assertGreater(w.stats.fit_fallback, 0)
+        for sec in (109, 112, 113):
+            self.assertAlmostEqual(out[sec], 600000, delta=1)
+
+    def test_mapping_jump_falls_back_to_report_boundaries(self):
+        # 実時刻との対応(mono_to_real)が途中で0.3秒飛んだ秒は、補間した窓が1秒から外れるので、
+        # 以前の方式(区切りの報告の位置)の値を出す。おかしな値は出さず、秒も欠けない
+        reps = make_reports(dur=30, jitter=0.0)
+        w = SecondWindower()
+        out = []
+        i = 0
+        for sec in range(101, 131):
+            now = sec + 0.02
+            while i < len(reps) and reps[i][0] <= now:
+                w.add(reps[i][1], reps[i][0])
+                i += 1
+            off = 0.3 if sec >= 115 else 0.0
+            out += w.emit(off, now + off)
+        self.assertEqual(w.stats.interp_fallback, 1)
+        ts = [t for t, _ in out]
+        self.assertEqual(ts, list(range(ts[0], ts[-1] + 1)))
+        for _, fx in out:
+            self.assertAlmostEqual(fx, 600000, delta=1)
+
     def test_last_report_before_gap_is_not_used(self):
         # ACを抜く瞬間の最後のパルスは時刻がずれる。その報告を区切りにした秒は出さない
         reps = make_reports(dur=20, gaps=[(110.01, 114.0)])

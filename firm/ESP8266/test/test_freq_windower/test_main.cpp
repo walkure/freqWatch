@@ -28,14 +28,18 @@ struct Gap { double a, b; };
 
 // 真の時刻tで来るエッジから、6周期ごとの報告を作る(windower.pyのmake_reportsと同じ)。gaps中はエッジ無し
 std::vector<SimRep> makeReports(double freq = 60.0, double t0 = 100.3, double dur = 30.0, uint32_t ts0 = 123456,
-                                std::vector<Gap> gaps = {}, double lat = 0.004, double jitter = 0.002, unsigned seed = 1) {
+                                std::vector<Gap> gaps = {}, double lat = 0.004, double jitter = 0.002, unsigned seed = 1,
+                                double chirp = 0.0) {
   srand(seed);
   std::vector<SimRep> out;
   uint32_t seg = 1, n = 0;
   bool     havePrev = false;
   double   prevT = 0;
+  // chirp(Hz/秒)を与えると、周波数がfreqから一定の速さで変わっていく(各周期の長さはその周期の始まりの周波数で決める)
+  double tc = t0;
   for (long k = 0;; k++) {
-    double t = t0 + k / freq;
+    double t = chirp != 0.0 ? tc : t0 + k / freq;
+    tc = t + 1.0 / (freq + chirp * (t - t0));
     if (t >= t0 + dur) break;
     bool inGap = false;
     for (auto &g : gaps) {
@@ -432,6 +436,74 @@ void test_presync_rebase_is_continuous(void) {
   }
 }
 
+// 周波数が一定の速さで変わるとき、出した値と真の窓[N−1, N](推定時刻で。遅れlatの分だけ真の時刻より後)の
+// 平均周波数との差(×10000)の最大。windower.pyの_chirp_errors()と同じ
+double chirpMaxError(bool interpolate, double freq, double chirp) {
+  const double lat = 0.004, t0 = 100.3;
+  FreqWindower w(FreqWindower::BOUNDARY_FIT_K, interpolate);
+  auto out = run(w, makeReports(freq, t0, 40, 123456, {}, lat, 0.0, 1, chirp), 140);
+  TEST_ASSERT_TRUE(out.size() > 30);
+  double mx = 0;
+  for (auto &o : out) {
+    double mid = o.t - 0.5 - lat - 0.5 / freq; // 周波数は半周期遅れた時刻の値(makeReportsの作り方)
+    double e = fabs((double)o.f - (freq + chirp * (mid - t0)) * 10000);
+    if (e > mx) mx = e;
+  }
+  return mx;
+}
+
+void test_interpolated_window_is_exactly_one_second(void) {
+  // 区切りを秒Nへ補間すれば、周波数が変わっていても窓は[N−1, N]の平均になる。補間しないと最大±0.05秒ずれる
+  TEST_ASSERT_TRUE(chirpMaxError(true, 60.0, 0.05) <= 1.5);
+  TEST_ASSERT_TRUE(chirpMaxError(false, 60.0, 0.05) > 10);
+}
+
+void test_interpolated_window_50hz(void) {
+  TEST_ASSERT_TRUE(chirpMaxError(true, 50.0, 0.05) <= 1.5);
+  TEST_ASSERT_TRUE(chirpMaxError(false, 50.0, 0.05) > 10);
+}
+
+void test_interpolated_window_near_60hz_has_no_lasting_offset(void) {
+  TEST_ASSERT_TRUE(chirpMaxError(true, 60.0, 0.002) < 1.0);
+}
+
+void test_interpolation_with_fit_fallback(void) {
+  // 区切りの報告の次の報告が1ms遅れていて当てはめをやめても、中央値の傾きで補間して値は正しい
+  auto reps = makeReports(60.0, 100.3, 20, 123456, {}, 0.004, 0.0);
+  size_t k = 0;
+  while (fabs(reps[k].edge - 110.0) >= 0.06) k++;
+  reps[k + 1].ts += 1500;
+  FreqWindower w;
+  auto out = run(w, reps, 125);
+  TEST_ASSERT_TRUE(w.stats().fitFallback > 0);
+  for (auto &o : out) {
+    if (o.t == 109 || o.t == 112 || o.t == 113) {
+      TEST_ASSERT_UINT32_WITHIN(1, 600000, o.f);
+    }
+  }
+  TEST_ASSERT_TRUE(has(out, 109) && has(out, 112) && has(out, 113));
+}
+
+void test_mapping_jump_falls_back_to_report_boundaries(void) {
+  // 実時刻との対応が途中で0.3秒飛んだ秒は、補間した窓が1秒から外れるので、区切りの報告の位置で区切った値を出す
+  auto reps = makeReports(60.0, 100.3, 30, 123456, {}, 0.004, 0.0);
+  FreqWindower w;
+  std::vector<Out> out;
+  size_t i = 0;
+  for (long sec = 101; sec <= 130; sec++) {
+    double now = sec + 0.02;
+    while (i < reps.size() && reps[i].arrival <= now) {
+      w.add(reps[i].seg, reps[i].n, reps[i].ts, (int64_t)llround(reps[i].arrival * US));
+      i++;
+    }
+    double off = sec >= 115 ? 0.3 : 0.0;
+    w.emit((int64_t)llround(off * US), (int64_t)llround((now + off) * US), collect, &out);
+  }
+  TEST_ASSERT_EQUAL_UINT32(1, w.stats().interpFallback);
+  expectConsecutive(out);
+  expectAllNear(out, 600000, 1);
+}
+
 int main(int argc, char **argv) {
   UNITY_BEGIN();
   RUN_TEST(test_every_second_once);
@@ -454,5 +526,10 @@ int main(int argc, char **argv) {
   RUN_TEST(test_shifted_first_and_last_reports_are_not_fitted);
   RUN_TEST(test_reports_resuming_after_wait_timeout_give_no_bad_value);
   RUN_TEST(test_presync_rebase_is_continuous);
+  RUN_TEST(test_interpolated_window_is_exactly_one_second);
+  RUN_TEST(test_interpolated_window_50hz);
+  RUN_TEST(test_interpolated_window_near_60hz_has_no_lasting_offset);
+  RUN_TEST(test_interpolation_with_fit_fallback);
+  RUN_TEST(test_mapping_jump_falls_back_to_report_boundaries);
   return UNITY_END();
 }
