@@ -241,6 +241,10 @@ void load(time_t now){
       st.ntpDelayUs = ns.lastDelayUs;
       st.ntpSysErrUs = ns.lastSysErrUs;
       st.clockSets = ns.clockSets;
+      st.ntpStepsHeld = ns.stepsHeld;
+      st.ntpChecks = ns.checks;
+      st.ntpSwitches = ns.primarySwitches;
+      st.ntpPrimary = ns.primary;
       st.ntpResidUs = ns.lastResidUs;
       mqttUplinkPushStatus(st);
     }

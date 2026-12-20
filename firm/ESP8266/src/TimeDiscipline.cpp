@@ -135,6 +135,15 @@ bool TimeDiscipline::addSample(int64_t monoUs, int64_t thetaUs, int64_t delayUs)
   return true;
 }
 
+void TimeDiscipline::restart() {
+  count_ = 0;
+  head_ = 0;
+  recentCount_ = 0;
+  recentHead_ = 0;
+  consecRej_ = 0;
+  restarts_++;
+}
+
 bool TimeDiscipline::monoToReal(int64_t monoUs, int64_t *thetaUs) const {
   if (!valid()) {
     return false;

@@ -1,4 +1,5 @@
-// NtpCalc(NTPの要求・応答・往復の遅れの補正)とTimeDiscipline(TCXOで進めてNTPで合わせる時刻)のユニットテスト。
+// NtpCalc(NTPの要求・応答・往復の遅れの補正)とTimeDiscipline(TCXOで進めてNTPで合わせる時刻)、
+// TimeVote(複数のNTPサーバーの多数決と、時計を大きく動かしてよいか)のユニットテスト。
 //
 // 実行: pio test -e native
 
@@ -9,6 +10,7 @@
 
 #include "../../src/NtpCalc.h"
 #include "../../src/TimeDiscipline.h"
+#include "../../src/TimeVote.h"
 
 namespace {
 
@@ -287,6 +289,97 @@ void test_no_mapping_no_model() {
   TEST_ASSERT_FALSE(d.monoToReal(1000, &th));
 }
 
+// ---- TimeVote ----
+static const int64_t SEC = 1000000;
+static const int64_t MS = 1000;
+static const int64_t YEAR = 365LL * 86400 * SEC;
+static const int64_t NOW = 1797700000LL * SEC; // 2026-12頃
+static const int64_t FLOOR = 1797500000LL * SEC;
+
+// 5つが数ms〜十数msの片寄りで一致: 合意あり、値は中央値、往復の短い源
+static void test_vote_all_agree() {
+  TimeVote::Sample s[] = {{0, 0, 12 * MS}, {1, 1 * MS, 22 * MS}, {2, 8 * MS, 65 * MS}, {3, -3 * MS, 45 * MS}, {4, 2 * MS, 15 * MS}};
+  TimeVote::Result r = TimeVote::vote(s, 5);
+  TEST_ASSERT_TRUE(r.consensus);
+  TEST_ASSERT_EQUAL_UINT32(5, r.agreeCount);
+  TEST_ASSERT_EQUAL_INT64(1 * MS, r.theta);
+  TEST_ASSERT_EQUAL_UINT8(0, r.bestSource);
+}
+
+// 1つ(当てはめに使うNICT)だけが1年先: 残り4つで合意、NICTは合意と一致しない
+static void test_vote_one_falseticker() {
+  TimeVote::Sample s[] = {{0, YEAR, 12 * MS}, {1, 1 * MS, 22 * MS}, {2, 8 * MS, 65 * MS}, {3, -3 * MS, 45 * MS}, {4, 2 * MS, 15 * MS}};
+  TimeVote::Result r = TimeVote::vote(s, 5);
+  TEST_ASSERT_TRUE(r.consensus);
+  TEST_ASSERT_EQUAL_UINT32(4, r.agreeCount);
+  TEST_ASSERT_FALSE(TimeVote::agrees(YEAR, r.theta));
+  TEST_ASSERT_EQUAL_UINT8(4, r.bestSource);
+}
+
+// NICTとmfeedのように同じ上流の2つが一緒に狂っても、残り3つで合意(2対3)
+static void test_vote_two_correlated_wrong() {
+  TimeVote::Sample s[] = {{0, 300 * MS, 12 * MS}, {1, 301 * MS, 13 * MS}, {2, 8 * MS, 65 * MS}, {3, -3 * MS, 45 * MS}, {4, 2 * MS, 15 * MS}};
+  TimeVote::Result r = TimeVote::vote(s, 5);
+  TEST_ASSERT_TRUE(r.consensus);
+  TEST_ASSERT_EQUAL_UINT32(3, r.agreeCount);
+  TEST_ASSERT_TRUE(TimeVote::agrees(r.theta, 0));
+}
+
+// 応答が2つだけ、または3つがばらばら: 合意なし
+static void test_vote_too_few_or_scattered() {
+  TimeVote::Sample two[] = {{0, 0, 12 * MS}, {4, 1 * MS, 15 * MS}};
+  TEST_ASSERT_FALSE(TimeVote::vote(two, 2).consensus);
+  TimeVote::Sample sc[] = {{0, 0, 12 * MS}, {1, 2 * SEC, 22 * MS}, {2, 5 * SEC, 65 * MS}, {3, -3 * SEC, 45 * MS}};
+  TEST_ASSERT_FALSE(TimeVote::vote(sc, 4).consensus);
+  TEST_ASSERT_FALSE(TimeVote::vote(sc, 0).consensus);
+}
+
+// ふだんの合わせ直し(1秒未満)は合意が無くても合わせる
+// 往復の長い測定は、その半分まで片寄りうるので一致の幅を広げる(台湾へ往復198ms・差-71msの実例)
+static void test_vote_long_delay_widens_tolerance() {
+  TEST_ASSERT_FALSE(TimeVote::agrees(0, 120 * MS));
+  TEST_ASSERT_TRUE(TimeVote::agrees(0, 120 * MS, 200 * MS));
+  TimeVote::Sample s[] = {{4, 0, 11 * MS}, {0, -30 * SEC, 14 * MS}, {1, -5 * MS, 40 * MS}, {2, -71 * MS, 198 * MS}};
+  TimeVote::Result r = TimeVote::vote(s, 4);
+  TEST_ASSERT_TRUE(r.consensus);
+  TEST_ASSERT_EQUAL_UINT32(3, r.agreeCount);
+  // 1秒の飛びは往復が長くても見分ける
+  TEST_ASSERT_FALSE(TimeVote::agrees(0, SEC, 400 * MS));
+}
+
+static void test_step_small_always() {
+  TEST_ASSERT_TRUE(TimeVote::judgeStep(true, NOW, NOW + 3 * MS, false, FLOOR) == TimeVote::Step::Set);
+  TEST_ASSERT_TRUE(TimeVote::judgeStep(true, NOW, NOW - 999 * MS, false, FLOOR) == TimeVote::Step::Set);
+}
+
+// 1秒以上は合意と一致するときだけ
+static void test_step_large_needs_consensus() {
+  TEST_ASSERT_TRUE(TimeVote::judgeStep(true, NOW, NOW - 30 * SEC, false, FLOOR) == TimeVote::Step::HoldNoConsensus);
+  TEST_ASSERT_TRUE(TimeVote::judgeStep(true, NOW, NOW - 30 * SEC, true, FLOOR) == TimeVote::Step::Set);
+  TEST_ASSERT_TRUE(TimeVote::judgeStep(true, NOW, NOW + 30 * SEC, true, FLOOR) == TimeVote::Step::Set);
+}
+
+// 時刻が合った後、1000秒を超えて未来へは合意があっても動かさない(過去へは合意があれば動かす)
+static void test_step_panic_forward() {
+  TEST_ASSERT_TRUE(TimeVote::judgeStep(true, NOW, NOW + YEAR, true, FLOOR) == TimeVote::Step::HoldPanic);
+  TEST_ASSERT_TRUE(TimeVote::judgeStep(true, NOW, NOW + 999 * SEC, true, FLOOR) == TimeVote::Step::Set);
+  TEST_ASSERT_TRUE(TimeVote::judgeStep(true, NOW, NOW - 2000 * SEC, true, FLOOR) == TimeVote::Step::Set);
+}
+
+// 起動直後は合意と一致するときだけ。どんな場合もビルド日より前には合わせない
+static void test_step_first_and_floor() {
+  TEST_ASSERT_TRUE(TimeVote::judgeStep(false, 5 * SEC, NOW, false, FLOOR) == TimeVote::Step::HoldNoConsensus);
+  TEST_ASSERT_TRUE(TimeVote::judgeStep(false, 5 * SEC, NOW, true, FLOOR) == TimeVote::Step::Set);
+  TEST_ASSERT_TRUE(TimeVote::judgeStep(false, 5 * SEC, FLOOR - SEC, true, FLOOR) == TimeVote::Step::HoldFloor);
+  TEST_ASSERT_TRUE(TimeVote::judgeStep(true, FLOOR + 10 * SEC, FLOOR - SEC, true, FLOOR) == TimeVote::Step::HoldFloor);
+}
+
+static void test_build_date_floor() {
+  TEST_ASSERT_EQUAL_INT64(1797724800LL - 86400, TimeVote::buildDateFloorSec("Dec 20 2026")); // 2026-12-20 00:00 UTC の前日
+  TEST_ASSERT_EQUAL_INT64(1767225600LL - 86400, TimeVote::buildDateFloorSec("Jan  1 2026"));
+  TEST_ASSERT_EQUAL_INT64(0, TimeVote::buildDateFloorSec("???"));
+}
+
 int main(int, char **) {
   UNITY_BEGIN();
   RUN_TEST(test_offset_delay_symmetric);
@@ -301,5 +394,15 @@ int main(int, char **) {
   RUN_TEST(test_first_slow_sample_dropped_later);
   RUN_TEST(test_delay_limit_follows_path_change);
   RUN_TEST(test_no_mapping_no_model);
+  RUN_TEST(test_vote_all_agree);
+  RUN_TEST(test_vote_one_falseticker);
+  RUN_TEST(test_vote_two_correlated_wrong);
+  RUN_TEST(test_vote_too_few_or_scattered);
+  RUN_TEST(test_vote_long_delay_widens_tolerance);
+  RUN_TEST(test_step_small_always);
+  RUN_TEST(test_step_large_needs_consensus);
+  RUN_TEST(test_step_panic_forward);
+  RUN_TEST(test_step_first_and_floor);
+  RUN_TEST(test_build_date_floor);
   return UNITY_END();
 }

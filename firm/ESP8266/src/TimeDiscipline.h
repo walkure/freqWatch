@@ -48,6 +48,10 @@ public:
   // 使ったらtrue(対応づけがまだ無い、往復が長い、当てはめから外れて捨てた、ならfalse)
   bool addSample(int64_t monoUs, int64_t thetaUs, int64_t delayUs);
 
+  // 点と往復の記録を捨てて始め直す(傾きとTCXOの時間軸は残す)。測るサーバーを替えたとき:
+  // サーバーごとに経路の片寄りと往復が違うので、混ぜると当てはめが段差でふらつき、往復の上限も合わない
+  void restart();
+
   // 単調な時計monoUsでの θ(実時刻 − 単調な時計)。当てはめがまだ無ければfalse
   bool monoToReal(int64_t monoUs, int64_t *thetaUs) const;
 
