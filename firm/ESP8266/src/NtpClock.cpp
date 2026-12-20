@@ -181,7 +181,7 @@ void switchPrimary(size_t to, const __FlashStringHelper *why) {
   if (to == s_primary) {
     return;
   }
-  Serial.printf("ntp: primary %u -> %u (", (unsigned)s_primary, (unsigned)to);
+  Serial.printf_P(PSTR("ntp: primary %u -> %u ("), (unsigned)s_primary, (unsigned)to);
   Serial.print(why);
   Serial.println(')');
   s_primary = to;
@@ -233,7 +233,7 @@ void applyPrimary(bool voted, const TimeVote::Result &r) {
     s_stats.stepsHeld++;
     s_immediate = true;
     if (!s_haveTime) bootRetryLater();
-    Serial.printf("ntp: step held (no consensus %u/%u) server=%u step=%lldus\n", (unsigned)r.agreeCount,
+    Serial.printf_P(PSTR("ntp: step held (no consensus %u/%u) server=%u step=%lldus\n"), (unsigned)r.agreeCount,
                   (unsigned)(s_voteCount), (unsigned)s_primary, (long long)(s_bestTheta - sysTheta));
     return;
   }
@@ -252,14 +252,15 @@ void applyPrimary(bool voted, const TimeVote::Result &r) {
   if (v != TimeVote::Step::Set) {
     s_stats.stepsHeld++;
     if (!s_haveTime) bootRetryLater();
-    Serial.printf("ntp: step held (%s) server=%u step=%lldus\n",
-                  v == TimeVote::Step::HoldPanic ? "panic" : v == TimeVote::Step::HoldFloor ? "floor" : "no consensus",
-                  (unsigned)s_primary, (long long)(theta - sysTheta));
+    Serial.print(v == TimeVote::Step::HoldPanic   ? F("ntp: step held (panic)")
+                 : v == TimeVote::Step::HoldFloor ? F("ntp: step held (floor)")
+                                                  : F("ntp: step held (no consensus)"));
+    Serial.printf_P(PSTR(" server=%u step=%lldus\n"), (unsigned)s_primary, (long long)(theta - sysTheta));
     return;
   }
   setSystemClock(mono, theta);
   markHaveTime();
-  Serial.printf("ntp: server=%u delay=%ldus sysErr=%ldus used=%d resid=%ldus\n", (unsigned)s_primary, (long)s_bestDelay,
+  Serial.printf_P(PSTR("ntp: server=%u delay=%ldus sysErr=%ldus used=%d resid=%ldus\n"), (unsigned)s_primary, (long)s_bestDelay,
                 (long)s_stats.lastSysErrUs, used ? 1 : 0, (long)(used ? s_disc.lastResidualUs() : 0));
 }
 
@@ -296,9 +297,9 @@ void finishCheck() {
   s_phase = Phase::Idle;
   s_stats.checks++;
   const TimeVote::Result r = TimeVote::vote(s_votes, s_voteCount);
-  Serial.printf("ntp: check replies=%u agree=%u", (unsigned)s_voteCount, (unsigned)r.agreeCount);
+  Serial.printf_P(PSTR("ntp: check replies=%u agree=%u"), (unsigned)s_voteCount, (unsigned)r.agreeCount);
   for (size_t i = 0; i < s_voteCount; i++) {
-    Serial.printf(" %u:%+lldus/%ldus", (unsigned)s_votes[i].source, (long long)(s_votes[i].theta - s_votes[0].theta),
+    Serial.printf_P(PSTR(" %u:%+lldus/%ldus"),(unsigned)s_votes[i].source, (long long)(s_votes[i].theta - s_votes[0].theta),
                   (long)s_votes[i].delay);
   }
   Serial.println();
