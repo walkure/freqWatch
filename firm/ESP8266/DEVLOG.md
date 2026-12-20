@@ -422,6 +422,7 @@ PC817基板のPython送信に入れた区切りの当てはめ(`../CH32V003/BRIN
   - NICTが答えなかった組でも、ほかの源に問い合わせる。ほかの2つ以上が互いに一致して答えればNICTだけが落ちている(3組続けば替える)。ほかもほとんど答えなければWiFi・回線が怪しいとみて、源も時計も当てはめも変えない(statusの`ntpw`、シリアルの`ntp: network suspect, keeping primary`)。
   - NICT以外を使っている間に、NICTがその源と一致したらNICTへ戻す。
   - ESPr Developerで、試験用のビルド(4組目から応答を捨てる仕掛け、コミットしない)で確かめた。全部の源の応答を捨てると`check server=0 replies=0`→`network suspect, keeping primary`が2組続き、源はNICTのまま。NICTの応答だけを捨てると、ほかの4つが答えて一致する組が3組続いたところで`primary 0 -> 4 (no reply, others ok)`となり、その後はCloudflareで当てはめ、ほかの源の裏付けを取って合わせた(`ntpsv=4`・`ntpp=1`・`ntpw=0`・`ntph=0`)。起動時はどちらも4つの源がNICTを支持した(`support=4`)。単体テストは61件。
+  - 4・5組目だけNICTの応答を30秒過去にずらす試験もした。4組目で`check server=0 replies=3 support=0 oppose=3`(ほかの3つはNICTより+30.0秒で一致)→`primary 0 -> 4 (contradicted)`、5組目はCloudflareで支持3・反対1(ずれたNICT)、NICTが戻った6組目で支持4→`primary 4 -> 0 (preferred agrees)`。時計は動かず(`ntph=0`)。これで、狂ったNICTから替える経路とNICTへ戻す経路を、作り直した版で確かめた。
 - 本番の基板もESPr Developerも、MQTTが必ず秒:08か:38(pingの:07・:37の直後)に切れてすぐ戻ることがある。本番は記録のある12-18 23時以降、12-19に22回(01〜04時に集中)、12-20に60回(07〜08時・11時に集中)、12-19の書き込み後の昼はゼロ。今回のNTPの変更より前からで、pingがWireGuardの先で通らない時間帯があるとみている。周波数の欠けは無い。NTPとは別の問題として後で調べる。
 - 大きさ(esp8266、多数決を入れる前の`267aace`との差): Flash +3.8KB(414,253B、39.7%)、静的なRAM +344B(47,300B)。最初はログの書式の文字列が`.rodata`(ESP8266ではRAM)に載って+616Bだったので、`printf_P`/`PSTR`でFlashへ移した。残りは源のアドレス・多数決の配列(`.bss` +200B)と、源のホスト名(lwIPのDNSに渡すのでRAMのまま)。ESPr Developerの空きヒープは27,184B(入れる前の版で中央値27,200B)。
 - もし起きてしまったら: ESP8266がWiFiにつながっていて、サーバーにハンドシェイクの開始は届くのにつながらないなら、これを疑う。サーバーのWireGuardのインターフェイスを再起動する(またはピアを登録し直す)と、覚えている時刻が消える。ESP8266の側からは直せない(CLAUDE.mdにも記載)。
