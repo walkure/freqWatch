@@ -35,6 +35,7 @@ constexpr int64_t  SET_CLOCK_ABOVE_US = 2000;     // 当てはめとシステム
 constexpr int64_t  SANITY_US = 1000000;           // 当てはめと測った時刻がこれ以上違えば、測った時刻を使う
 constexpr size_t   N = NTP_SERVER_COUNT;
 constexpr size_t   PREFERRED = 0;                 // 当てはめに使いたい源(往復が一番短いNICT)
+constexpr uint32_t FAIL_SWITCH = 3;              // 時刻が合った後、これだけ続けて応答が無ければ源を替える
 
 TimeDiscipline s_disc;
 int64_t        s_floorUs = 0; // ビルドした日の前日。これより前には合わせない(RFC 8633 5.2節)
@@ -61,6 +62,7 @@ int64_t  s_lastSlot = -1;
 int64_t  s_lastFastSlot = -1;
 time_t   s_fastUntil = 0;     // この時刻までは FAST_SLOT_SEC ごと
 time_t   s_lastCheck = 0;     // 最後に確かめた時刻
+uint32_t s_consecFail = 0;   // 続けて応答が無かった組の数
 uint32_t s_nextBootMs = 0;    // 時刻がまだ無い間、次の組を始めてよいmillis()
 uint32_t s_phaseStartMs = 0;
 uint32_t s_gapMs = REQ_GAP_MS;
@@ -269,10 +271,18 @@ void finishPrimary() {
     s_phase = Phase::Idle;
     s_stats.failed++;
     Serial.println(F("ntp: no usable reply"));
-    switchPrimary((s_primary + 1) % N, F("no reply"));
+    // 時刻が合った後は、1組応答が無かっただけでは源を替えない(替えると当てはめを捨てる。回線が一時的に
+    // 詰まっただけのことが多い。DEVLOG.md 14節)。次の47秒に同じ源で測り直し、FAIL_SWITCH 組続けて
+    // 無いときだけ替える
+    if (!s_haveTime || ++s_consecFail >= FAIL_SWITCH) {
+      s_consecFail = 0;
+      switchPrimary((s_primary + 1) % N, F("no reply"));
+    }
+    s_immediate = true;
     bootRetryLater();
     return;
   }
+  s_consecFail = 0;
   // 確かめるか: 初めて・1時間ごと・今の時計から1秒以上・当てはめから外れる(当てはめを始め直させる前に)
   int64_t       mono;
   const int64_t sysTheta = sysThetaNow(&mono);
