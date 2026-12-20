@@ -222,21 +222,21 @@ void bootRetryLater() {
   s_nextBootMs = millis() + BOOT_RETRY_MS;
 }
 
-// 時計を合わせる。voted: 確かめをしたか、r: その多数決
-void applyPrimary(bool voted, const TimeVote::Result &r) {
+// 当てはめに使う源の測定で時計を合わせる。confirmed: ほかの源の裏付けがあり、狂っていない
+// (確かめなかった・回線が怪しいならfalse。そのときは1秒未満の合わせ直しだけ)
+void applyPrimary(bool confirmed) {
   int64_t mono;
   const int64_t sysTheta = sysThetaNow(&mono);
   s_stats.lastSysErrUs = (int32_t)(sysTheta - s_bestTheta);
   s_stats.lastDelayUs = (int32_t)s_bestDelay;
   const bool far = s_bestTheta - sysTheta >= TimeVote::STEP_US || sysTheta - s_bestTheta >= TimeVote::STEP_US;
-  const bool primaryAgrees = voted && r.consensus && TimeVote::agrees(s_bestTheta, r.theta, s_bestDelay);
-  if ((far || !s_haveTime) && !primaryAgrees) {
-    // 1秒以上違う(または初めて)のに、多数決で確かめられない: 当てはめにも入れない
+  if ((far || !s_haveTime) && !confirmed) {
+    // 1秒以上違う(または初めて)のに裏付けが無い: 当てはめにも入れない
     s_stats.stepsHeld++;
     s_immediate = true;
     if (!s_haveTime) bootRetryLater();
-    Serial.printf_P(PSTR("ntp: step held (no consensus %u/%u) server=%u step=%lldus\n"), (unsigned)r.agreeCount,
-                  (unsigned)(s_voteCount), (unsigned)s_primary, (long long)(s_bestTheta - sysTheta));
+    Serial.printf_P(PSTR("ntp: step held (unconfirmed) server=%u step=%lldus\n"), (unsigned)s_primary,
+                    (long long)(s_bestTheta - sysTheta));
     return;
   }
   const bool used = s_disc.addSample(s_bestMono, s_bestTheta, s_bestDelay);
@@ -249,41 +249,48 @@ void applyPrimary(bool voted, const TimeVote::Result &r) {
   if (s_disc.monoToReal(mono, &fit) && fit - s_bestTheta < SANITY_US && s_bestTheta - fit < SANITY_US) {
     theta = fit;
   }
-  const bool targetAgrees = voted && r.consensus && TimeVote::agrees(theta, r.theta, s_bestDelay);
-  const TimeVote::Step v = TimeVote::judgeStep(s_haveTime, mono + sysTheta, mono + theta, targetAgrees, s_floorUs);
+  const TimeVote::Step v = TimeVote::judgeStep(s_haveTime, mono + sysTheta, mono + theta, confirmed, s_floorUs);
   if (v != TimeVote::Step::Set) {
     s_stats.stepsHeld++;
     if (!s_haveTime) bootRetryLater();
     Serial.print(v == TimeVote::Step::HoldPanic   ? F("ntp: step held (panic)")
                  : v == TimeVote::Step::HoldFloor ? F("ntp: step held (floor)")
-                                                  : F("ntp: step held (no consensus)"));
+                                                  : F("ntp: step held (unconfirmed)"));
     Serial.printf_P(PSTR(" server=%u step=%lldus\n"), (unsigned)s_primary, (long long)(theta - sysTheta));
     return;
   }
   setSystemClock(mono, theta);
   markHaveTime();
-  Serial.printf_P(PSTR("ntp: server=%u delay=%ldus sysErr=%ldus used=%d resid=%ldus\n"), (unsigned)s_primary, (long)s_bestDelay,
-                (long)s_stats.lastSysErrUs, used ? 1 : 0, (long)(used ? s_disc.lastResidualUs() : 0));
+  Serial.printf_P(PSTR("ntp: server=%u delay=%ldus sysErr=%ldus used=%d resid=%ldus\n"), (unsigned)s_primary,
+                  (long)s_bestDelay, (long)s_stats.lastSysErrUs, used ? 1 : 0,
+                  (long)(used ? s_disc.lastResidualUs() : 0));
+}
+
+void startCheck() {
+  s_phase = Phase::Check;
+  s_phaseStartMs = millis();
+  s_sent = 0;
+  s_voteCount = 0;
 }
 
 void finishPrimary() {
   if (!s_haveBest) {
-    s_phase = Phase::Idle;
     s_stats.failed++;
     Serial.println(F("ntp: no usable reply"));
-    // 時刻が合った後は、1組応答が無かっただけでは源を替えない(替えると当てはめを捨てる。回線が一時的に
-    // 詰まっただけのことが多い。DEVLOG.md 14節)。次の47秒に同じ源で測り直し、FAIL_SWITCH 組続けて
-    // 無いときだけ替える
-    if (!s_haveTime || ++s_consecFail >= FAIL_SWITCH) {
-      s_consecFail = 0;
+    if (!s_haveTime) {
+      // 起動直後: 捨てる当てはめが無いので、すぐ次の源で
+      s_phase = Phase::Idle;
       switchPrimary((s_primary + 1) % N, F("no reply"));
+      bootRetryLater();
+      return;
     }
-    s_immediate = true;
-    bootRetryLater();
+    // 時刻が合った後: 当てはめに使う源だけが落ちているのか、回線が怪しいのかを、ほかの源で確かめる
+    startCheck();
     return;
   }
   s_consecFail = 0;
-  // 確かめるか: 初めて・1時間ごと・今の時計から1秒以上・当てはめから外れる(当てはめを始め直させる前に)
+  // 確かめるか: 初めて・1時間ごと・今の時計から1秒以上・当てはめから外れる(当てはめを始め直させる前に)・
+  // NICT以外を使っている(戻せるか)
   int64_t       mono;
   const int64_t sysTheta = sysThetaNow(&mono);
   const time_t  now = time(nullptr);
@@ -292,36 +299,60 @@ void finishPrimary() {
   const bool    offFit = s_disc.monoToReal(s_bestMono, &fit) &&
                       (s_bestTheta - fit > TimeDiscipline::REJECT_US || fit - s_bestTheta > TimeDiscipline::REJECT_US);
   if (!s_haveTime || far || offFit || now - s_lastCheck >= CHECK_EVERY_SEC || s_primary != PREFERRED) {
-    s_phase = Phase::Check;
-    s_phaseStartMs = millis();
-    s_sent = 0;
-    s_voteCount = 0;
-    s_votes[s_voteCount++] = {(uint8_t)s_primary, s_bestTheta, s_bestDelay};
+    startCheck();
     return;
   }
   s_phase = Phase::Idle;
-  applyPrimary(false, TimeVote::Result{false, 0, 0, 0});
+  applyPrimary(false);
+}
+
+void printCheck(const TimeVote::Judgement *j) {
+  Serial.printf_P(PSTR("ntp: check server=%u replies=%u"), (unsigned)s_primary, (unsigned)s_voteCount);
+  if (j != nullptr) {
+    Serial.printf_P(PSTR(" support=%u oppose=%u"), (unsigned)j->supporters, (unsigned)j->opposers.count);
+  }
+  for (size_t i = 0; i < s_voteCount; i++) {
+    Serial.printf_P(PSTR(" %u:%+lldus/%ldus"), (unsigned)s_votes[i].source,
+                    (long long)(s_votes[i].theta - (s_haveBest ? s_bestTheta : s_votes[0].theta)),
+                    (long)s_votes[i].delay);
+  }
+  Serial.println();
 }
 
 void finishCheck() {
   s_phase = Phase::Idle;
   s_stats.checks++;
-  const TimeVote::Result r = TimeVote::vote(s_votes, s_voteCount);
-  Serial.printf_P(PSTR("ntp: check replies=%u agree=%u"), (unsigned)s_voteCount, (unsigned)r.agreeCount);
-  for (size_t i = 0; i < s_voteCount; i++) {
-    Serial.printf_P(PSTR(" %u:%+lldus/%ldus"),(unsigned)s_votes[i].source, (long long)(s_votes[i].theta - s_votes[0].theta),
-                  (long)s_votes[i].delay);
+  s_lastCheck = time(nullptr);
+  if (!s_haveBest) {
+    // 当てはめに使う源が答えなかった。ほかの源が互いに一致して答えていれば、その源だけが落ちている
+    // (FAIL_SWITCH 組続けば替える)。ほかもほとんど答えなければ、WiFi・回線が怪しいとみて何も変えない
+    // (源を替えると当てはめを捨てる。DEVLOG.md 14節)
+    printCheck(nullptr);
+    const TimeVote::Cluster c = TimeVote::largestCluster(s_votes, s_voteCount);
+    s_immediate = true;
+    if (c.count >= TimeVote::MIN_NET_OK) {
+      if (++s_consecFail >= FAIL_SWITCH) {
+        s_consecFail = 0;
+        switchPrimary(c.best, F("no reply, others ok"));
+      }
+    } else {
+      s_stats.netSuspect++;
+      Serial.println(F("ntp: network suspect, keeping primary"));
+    }
+    return;
   }
-  Serial.println();
-  if (r.consensus && !TimeVote::agrees(s_bestTheta, r.theta, s_bestDelay)) {
-    // 当てはめに使う源だけが多数と食い違った: その測定は使わず、合意の中で往復の一番短い源に替え、
-    // 時計は合意の値に合わせる(1秒以上なら judgeStep の決まりで)
-    switchPrimary(r.bestSource, F("disagrees with majority"));
+  const TimeVote::Sample    primary = {(uint8_t)s_primary, s_bestTheta, s_bestDelay};
+  const TimeVote::Judgement j = TimeVote::judge(primary, s_votes, s_voteCount);
+  printCheck(&j);
+  if (j.contradicted()) {
+    // 当てはめに使う源が狂っている: その測定は使わず、反対の組で往復の一番短い源に替え、時計はその組の値に
+    // (反対の組は2つ以上が互いに一致しているので裏付けあり。panic・ビルド日の決まりは守る)
+    switchPrimary(j.opposers.best, F("contradicted"));
     int64_t       mono;
     const int64_t sysTheta = sysThetaNow(&mono);
-    const TimeVote::Step v = TimeVote::judgeStep(s_haveTime, mono + sysTheta, mono + r.theta, true, s_floorUs);
+    const TimeVote::Step v = TimeVote::judgeStep(s_haveTime, mono + sysTheta, mono + j.opposers.theta, true, s_floorUs);
     if (v == TimeVote::Step::Set) {
-      setSystemClock(mono, r.theta);
+      setSystemClock(mono, j.opposers.theta);
       markHaveTime();
     } else {
       s_stats.stepsHeld++;
@@ -332,19 +363,18 @@ void finishCheck() {
     s_lastCheck = time(nullptr); // 時計を合わせた後の時刻で
     return;
   }
-  // 多数と一致する、または判断できない。当てはめに使いたい源(NICT)が合意に入っていれば戻す
-  if (r.consensus && s_primary != PREFERRED) {
+  const bool confirmed = j.corroborated();
+  applyPrimary(confirmed);
+  // NICT以外を使っていて、NICTが今の源と一致していれば戻す
+  if (s_primary != PREFERRED) {
     for (size_t i = 0; i < s_voteCount; i++) {
-      if (s_votes[i].source == PREFERRED && TimeVote::agrees(s_votes[i].theta, r.theta, s_votes[i].delay)) {
-        applyPrimary(true, r);
+      if (s_votes[i].source == PREFERRED && TimeVote::agrees(primary, s_votes[i])) {
         switchPrimary(PREFERRED, F("preferred agrees"));
         s_immediate = true;
-        s_lastCheck = time(nullptr);
-        return;
+        break;
       }
     }
   }
-  applyPrimary(true, r);
   s_lastCheck = time(nullptr);
 }
 
@@ -368,7 +398,7 @@ void steerSystemClock() {
 } // namespace
 
 // 互いに独立した源(RFC 8633 3.2節: 4つ以上)。どれもリープスミアをしない(しない源と混ぜない)。
-// 先頭(NICT)を当てはめに使い、残りは多数決の確かめに使う。mfeedはNICTを参照しているので入れない。
+// 先頭(NICT)を当てはめに使い、残りはNICTが狂っていないかの確かめに使う。mfeedはNICTを参照しているので入れない。
 // 選んだ理由・実測の往復は DEVLOG.md 14節
 const char *const NTP_SERVERS[NTP_SERVER_COUNT] = {
     "ntp.nict.jp",           // 0: NICT(日本標準時)

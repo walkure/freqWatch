@@ -496,7 +496,7 @@ bool mqttUplinkPushCh32vBoot(time_t seenAt, uint32_t clockHz, uint32_t icf, uint
 }
 
 void mqttUplinkPushStatus(const MqttUplinkStatus &st) {
-  StaticJsonDocument<768> doc; // 38項目。ESP8266では1項目16バイト(キーと文字列はポインタで持つ)
+  StaticJsonDocument<768> doc; // 39項目。ESP8266では1項目16バイト(キーと文字列はポインタで持つ)
   doc["t"] = (uint32_t)time(nullptr);
   doc["up"] = st.uptimeSec;
   doc["frames"] = st.frames;
@@ -537,7 +537,8 @@ void mqttUplinkPushStatus(const MqttUplinkStatus &st) {
   doc["ntpc"] = st.ntpChecks;
   doc["ntpp"] = st.ntpSwitches;
   doc["ntpsv"] = st.ntpPrimary;
-  char payload[896]; // 全項目が10桁でも約740バイト
+  doc["ntpw"] = st.ntpNetSuspect;
+  char payload[896]; // 全項目が10桁でも約760バイト
   size_t len = serializeJson(doc, payload, sizeof(payload));
   mqttClient.publish(mqttStatusTopicStr.c_str(), 1, true, payload, len);
 }

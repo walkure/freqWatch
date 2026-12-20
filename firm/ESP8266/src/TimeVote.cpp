@@ -2,28 +2,28 @@
 
 #include <string.h>
 
-TimeVote::Result TimeVote::vote(const Sample *s, size_t n) {
-  Result r = {false, 0, 0, 0};
-  size_t best = n;
+TimeVote::Cluster TimeVote::largestCluster(const Sample *s, size_t n) {
+  Cluster c = {0, 0, 0};
+  size_t  center = n;
   for (size_t i = 0; i < n; i++) {
     size_t cnt = 0;
     for (size_t j = 0; j < n; j++) {
       if (agrees(s[i], s[j])) cnt++;
     }
-    if (best == n || cnt > r.agreeCount || (cnt == r.agreeCount && s[i].delay < s[best].delay)) {
-      best = i;
-      r.agreeCount = cnt;
+    if (center == n || cnt > c.count || (cnt == c.count && s[i].delay < s[center].delay)) {
+      center = i;
+      c.count = cnt;
     }
   }
-  if (best == n || r.agreeCount < MIN_AGREE) {
-    return r;
+  if (center == n) {
+    return c;
   }
-  // 仲間の中央値と、往復の一番短い仲間
+  // 組の中央値と、往復の一番短い仲間
   int64_t members[16];
   size_t  m = 0;
-  size_t  fastest = best;
+  size_t  fastest = center;
   for (size_t j = 0; j < n && m < 16; j++) {
-    if (!agrees(s[best], s[j])) continue;
+    if (!agrees(s[center], s[j])) continue;
     members[m++] = s[j].theta;
     if (s[j].delay < s[fastest].delay) fastest = j;
   }
@@ -36,19 +36,33 @@ TimeVote::Result TimeVote::vote(const Sample *s, size_t n) {
     }
     members[b] = v;
   }
-  r.consensus = true;
-  r.theta = (m % 2) ? members[m / 2] : members[m / 2 - 1] / 2 + members[m / 2] / 2;
-  r.bestSource = s[fastest].source;
-  return r;
+  c.theta = (m % 2) ? members[m / 2] : members[m / 2 - 1] / 2 + members[m / 2] / 2;
+  c.best = s[fastest].source;
+  return c;
 }
 
-TimeVote::Step TimeVote::judgeStep(bool haveTime, int64_t sysRealUs, int64_t targetRealUs, bool targetAgrees,
+TimeVote::Judgement TimeVote::judge(const Sample &primary, const Sample *others, size_t n) {
+  Judgement j = {n, 0, {0, 0, 0}};
+  Sample    rest[16];
+  size_t    r = 0;
+  for (size_t i = 0; i < n; i++) {
+    if (agrees(primary, others[i])) {
+      j.supporters++;
+    } else if (r < 16) {
+      rest[r++] = others[i];
+    }
+  }
+  j.opposers = largestCluster(rest, r);
+  return j;
+}
+
+TimeVote::Step TimeVote::judgeStep(bool haveTime, int64_t sysRealUs, int64_t targetRealUs, bool confirmed,
                                    int64_t floorRealUs) {
   if (targetRealUs < floorRealUs) {
     return Step::HoldFloor;
   }
   if (!haveTime) {
-    return targetAgrees ? Step::Set : Step::HoldNoConsensus;
+    return confirmed ? Step::Set : Step::HoldUnconfirmed;
   }
   const int64_t d = targetRealUs - sysRealUs;
   if (d < STEP_US && d > -STEP_US) {
@@ -57,7 +71,7 @@ TimeVote::Step TimeVote::judgeStep(bool haveTime, int64_t sysRealUs, int64_t tar
   if (d > PANIC_US) {
     return Step::HoldPanic;
   }
-  return targetAgrees ? Step::Set : Step::HoldNoConsensus;
+  return confirmed ? Step::Set : Step::HoldUnconfirmed;
 }
 
 int64_t TimeVote::buildDateFloorSec(const char *date) {

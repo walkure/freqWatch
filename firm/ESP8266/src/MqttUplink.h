@@ -111,9 +111,10 @@ struct MqttUplinkStatus {
   int32_t  ntpResidUs;     // ntpe:  最後に使った測定の、使う前の当てはめからの外れ[µs]
   uint32_t clockSets;      // tset:  システムの時計をsettimeofday()で合わせた回数
   uint32_t ntpStepsHeld;   // ntph:  時計を合わせるのを見送った回数(合意が無い等。NtpClock.h)
-  uint32_t ntpChecks;      // ntpc:  多数決の確かめの回数
+  uint32_t ntpChecks;      // ntpc:  ほかの源で確かめた回数
   uint32_t ntpSwitches;    // ntpp:  当てはめに使う源を替えた回数
   uint32_t ntpPrimary;     // ntpsv: 今当てはめに使っている源(0=NICT)
+  uint32_t ntpNetSuspect;  // ntpw:  NTPがどの源からもほとんど返らず、回線が怪しいとみた回数
 };
 
 // 定期的に(load()から1分おきに)呼ぶ。QoS1・retain=trueでpublishする(購読開始直後でも

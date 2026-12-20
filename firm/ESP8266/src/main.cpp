@@ -245,6 +245,7 @@ void load(time_t now){
       st.ntpChecks = ns.checks;
       st.ntpSwitches = ns.primarySwitches;
       st.ntpPrimary = ns.primary;
+      st.ntpNetSuspect = ns.netSuspect;
       st.ntpResidUs = ns.lastResidUs;
       mqttUplinkPushStatus(st);
     }
