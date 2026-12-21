@@ -119,4 +119,6 @@ struct MqttUplinkStatus {
 
 // 定期的に(load()から1分おきに)呼ぶ。QoS1・retain=trueでpublishする(購読開始直後でも
 // 最新の状態が分かるように)。未接続なら何もしない(次の周期で最新値を送る)。
+// 構造体の値に加えて、MqttUplink.cpp自身が数えているpingの累計を載せる:
+// pgr = 1回目のpingが失敗して打ち直した回数、pgx = 打ち直しも失敗してMQTTを切った回数。
 void mqttUplinkPushStatus(const MqttUplinkStatus &st);

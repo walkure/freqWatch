@@ -75,8 +75,18 @@ constexpr uint32_t MQTT_CONNECT_STUCK_MS = 120000;
 
 Pinger mqPinger;
 bool doPing = false;
-bool doTimeout = false;
-constexpr uint32_t PING_INTERVAL_SEC = 30; // 常時稼働機のためトンネルへの定常負荷を抑える間隔。4発中3発以上失敗で異常判定
+constexpr uint32_t PING_INTERVAL_SEC = 30; // 常時稼働機のためトンネルへの定常負荷を抑える間隔。4発中3発以上失敗で失敗
+// 1回失敗したらPING_RETRY_MS後に打ち直し、それも失敗したときだけMQTTを切ってハンドシェイクをやり直す。
+// 1回で切っていた頃は、無線・APが1秒ほど詰まるだけで切れていた(DEVLOG.md 15節)。
+// 1回目の4発が終わってから5秒後なので、打ち直しは:13/:43ごろ。status(:23)・NTP(:47〜:58)と重ならない。
+constexpr uint32_t PING_RETRY_MS = 5000;
+bool pingEnded = false;         // OnEndが来た(結果はpingEndedFailed)。処理はloop()で行う
+bool pingEndedFailed = false;
+bool pingIsRetry = false;       // 最後に打ったのが再試行か
+bool pingRetryPending = false;  // 再試行を待っている
+uint32_t pingRetryAtMs = 0;     // 1回目の失敗を処理した時刻
+uint32_t pingRetries = 0;       // status pgr: 1回目が失敗して打ち直した回数
+uint32_t pingDrops = 0;         // status pgx: 再試行も失敗してMQTTを切った回数
 // pingは実時刻の毎分7秒・37秒に打つ。statusのpublish(main.cppのload()、毎分23秒)と14〜16秒ずらし、
 // 電流を引く通信が同じ秒に重ならないようにする。以前は30秒のTickerでWiFi接続時刻が起点だったため、
 // 起動ごとに秒が変わり、statusと重なることがあった(DEVLOG.md 10.1・10.3節)。
@@ -100,7 +110,9 @@ static void startPing() {
 static void stopPing() {
   pingActive = false;
   doPing = false;
-  doTimeout = false;
+  pingEnded = false;
+  pingIsRetry = false;
+  pingRetryPending = false;
 }
 
 bool doWifiReconnect = false;
@@ -294,8 +306,9 @@ void mqttUplinkSetup() {
   mqPinger.OnEnd([](const PingerResponse &r){
     // 打っている途中でWiFiが切れた・ピアが落ちた(pingを止めた)なら、その結果は捨てる。古い結果で
     // つなぎ直した後のMQTTを切ったり、再ハンドシェイクを起こしたりしないため
-    if (pingActive && r.TotalSentRequests - r.TotalReceivedResponses > 2) {
-      doTimeout = true;
+    if (pingActive) {
+      pingEndedFailed = r.TotalSentRequests - r.TotalReceivedResponses > 2;
+      pingEnded = true;
     }
     return true;
   });
@@ -368,12 +381,25 @@ void mqttUplinkLoop() {
     }
   }
 
-  if (doTimeout) {
-    doTimeout = false;
-    // グレースフルなdisconnect()は死んだトンネル越しにACKを待ち続け、_stateがDISCONNECTEDに戻らないまま
-    // 以降の再接続が永久にブロックされるため、force=trueで即座に状態をリセットする
-    mqttClient.disconnect(true);
-    esp_wireguard_force_handshake(&ctx);
+  if (pingEnded) {
+    pingEnded = false;
+    if (!pingEndedFailed) {
+      if (pingIsRetry) {
+        Serial.println(F("ping retry ok"));
+      }
+    } else if (!pingIsRetry) {
+      pingRetries++;
+      pingRetryPending = true;
+      pingRetryAtMs = millis();
+      Serial.println(F("ping failed, retrying in 5 s"));
+    } else {
+      pingDrops++;
+      Serial.println(F("ping failed twice, reconnecting MQTT and WireGuard"));
+      // グレースフルなdisconnect()は死んだトンネル越しにACKを待ち続け、_stateがDISCONNECTEDに戻らないまま
+      // 以降の再接続が永久にブロックされるため、force=trueで即座に状態をリセットする
+      mqttClient.disconnect(true);
+      esp_wireguard_force_handshake(&ctx);
+    }
   }
 
   // MQTTの接続がCONNECTINGのまま固まっていたら(mqttConnectingの説明を参照)、強制的に切断状態に
@@ -390,8 +416,16 @@ void mqttUplinkLoop() {
   }
 
   schedulePing();
-  if (doPing) {
+  if (pingRetryPending) {
+    doPing = false; // 再試行を待つ間の定期の枠は再試行で兼ねる(5秒なので通常は来ない)
+    if ((uint32_t)(millis() - pingRetryAtMs) >= PING_RETRY_MS) {
+      pingRetryPending = false;
+      pingIsRetry = true;
+      mqPinger.Ping(mqttBrokerIP, 4, 200);
+    }
+  } else if (doPing) {
     doPing = false;
+    pingIsRetry = false;
     mqPinger.Ping(mqttBrokerIP, 4, 200);   // タイムアウト(ms)の引数を忘れずに(Pinger::Pingにデフォルト値はない)
   }
 
@@ -496,7 +530,7 @@ bool mqttUplinkPushCh32vBoot(time_t seenAt, uint32_t clockHz, uint32_t icf, uint
 }
 
 void mqttUplinkPushStatus(const MqttUplinkStatus &st) {
-  StaticJsonDocument<768> doc; // 39項目。ESP8266では1項目16バイト(キーと文字列はポインタで持つ)
+  StaticJsonDocument<768> doc; // 41項目。ESP8266では1項目16バイト(キーと文字列はポインタで持つ)
   doc["t"] = (uint32_t)time(nullptr);
   doc["up"] = st.uptimeSec;
   doc["frames"] = st.frames;
@@ -538,7 +572,9 @@ void mqttUplinkPushStatus(const MqttUplinkStatus &st) {
   doc["ntpp"] = st.ntpSwitches;
   doc["ntpsv"] = st.ntpPrimary;
   doc["ntpw"] = st.ntpNetSuspect;
-  char payload[896]; // 全項目が10桁でも約760バイト
+  doc["pgr"] = pingRetries;
+  doc["pgx"] = pingDrops;
+  char payload[896]; // 全項目が10桁でも約790バイト
   size_t len = serializeJson(doc, payload, sizeof(payload));
   mqttClient.publish(mqttStatusTopicStr.c_str(), 1, true, payload, len);
 }
