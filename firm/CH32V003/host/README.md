@@ -50,6 +50,8 @@ CH32V003 の送る形式は2種類あり、どちらも受けられます(`../PR
 | `config.example.toml` | 設定の雛形 |
 | `requirements.txt` | 必要な Python パッケージ |
 | `freq-mqtt-sender.service` | systemd ユニットの例 |
+| `run.sh` | 試験用に systemd を使わず常駐させるスクリプト(下の「試験用に動かす」) |
+| `run39.py` | Python 3.9・3.10 で `tomllib` の代わりに `tomli` を使わせて動かす(`run.sh` が自動で使う) |
 
 ## 配線
 
@@ -69,6 +71,7 @@ CH32V003 の UART 出力を USB-UART 変換の RXD につなぎます。CH32V003
 ## 準備(Raspberry Pi OS Bookworm 以降)
 
 Python 3.11 以上が必要です(設定ファイルの読み込みに `tomllib` を使うため)。
+それより古い Python(Bullseye の 3.9 など)では、`requirements.txt` で入る `tomli` を使い、`run39.py` を通して動かします(`./venv/bin/python run39.py freq_mqtt_sender.py …`、テストは `./venv/bin/python run39.py -m unittest`)。
 
 paho-mqtt は 2.x が必要です。Bookworm の apt パッケージ(`python3-paho-mqtt`)は 1.6 系なので使えません。venv に pip で入れます。
 
@@ -120,6 +123,10 @@ sudo -u freq /opt/freq-sender/venv/bin/python /opt/freq-sender/freq_mqtt_sender.
 ```sh
 mosquitto_sub -h <broker> -t 'power/freq/<place>/#' -t 'power/freq/<place>' -v
 ```
+
+### 試験用に動かす(`run.sh`)
+
+試験の設置先では、systemd のユニットを入れずに `run.sh` で動かしています。このディレクトリに `venv` と `config.toml` を置いて、`nohup ./run.sh &` で始めます。落ちたら3秒後に起動し直し、`sender.log`・`run.log`・`raw.log`(`--raw-log-clock real`)を同じディレクトリに残します。止めるときは `run.sh` と `freq_mqtt_sender.py` の両方を止めます。`raw.log` は 60Hz で1日あたり約 45MB 増えます。
 
 ### systemd で常駐させる
 
