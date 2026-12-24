@@ -118,14 +118,15 @@ WCH-LinkEに電源を入れ直させ、続けて`wlink`で直接書きます(202
 pio run -e genericCH32V003J4M6          # .pio/build/genericCH32V003J4M6/firmware.bin を作る
 W=~/.platformio/packages/tool-wlink/wlink.exe
 F=.pio/build/genericCH32V003J4M6/firmware.bin
-$W set-power disable3v3; sleep 5; $W set-power enable3v3; $W --chip CH32V003 flash $F
+$W set-power disable3v3; sleep 15; $W set-power enable3v3; $W --chip CH32V003 flash $F
 ```
 
-- `sleep 5`は基板のコンデンサが抜けて、CH32V003がきちんとリセットされるのを待つ時間。`enable3v3`から`flash`の接続まではすぐ(1秒未満)なので、2秒の窓に間に合う。
+- `sleep 15`は基板のコンデンサが抜けて、CH32V003がきちんとリセットされるのを待つ時間。5秒では足りないことがあった(2026-12-24、PC817基板)。`enable3v3`から`flash`の接続まではすぐ(1秒未満)なので、2秒の窓に間に合う。
+- ESP8266基板では、これでもつながるのが半々だった(2026-12-24)。`Probe is not attached`やプロトコルエラーで失敗したら、同じ行をそのまま繰り返す(失敗したときは何も書かれていない)。
 - 書けたかを確かめるときは、もう一度電源を入れ直して2秒以内に読み出し、`firmware.bin`と比べる。読み出しでCPUが止まるので、最後にもう一度電源を入れ直して普通に起動させる。
 
   ```sh
-  $W set-power disable3v3; sleep 5; $W set-power enable3v3; $W --chip CH32V003 dump 0x08000000 <firmware.binの大きさ> --out dump.bin
+  $W set-power disable3v3; sleep 15; $W set-power enable3v3; $W --chip CH32V003 dump 0x08000000 <firmware.binの大きさ> --out dump.bin
   cmp dump.bin $F
   $W set-power disable3v3; sleep 3; $W set-power enable3v3
   ```

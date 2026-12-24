@@ -84,6 +84,12 @@
 // フレームの欠けが延びる。
 #define SWIO_WINDOW_MS             2000
 
+// ウォッチドッグ(IWDG)の時間(ms、LSI 128kHzを1/128分周した約1kHzで数える)。S行を送るたびにリロードする。
+// S行が出なくなれば(メインループでも割り込みでも、どこで止まっても)この時間で再起動し、BOOT行のrst=iwdgで分かる。
+// S行の間隔(約0.96秒)に対して約4倍。LSIは個体・温度で数十%ずれるので、それでもS行の間隔を下回らない幅にしてある。
+// 入れた経緯はBRINGUP_LOG.md 7.18節。
+#define WATCHDOG_MS                4000
+
 // TIM2の実効ティック周波数と、NOISE_MIN_MS未満のパルスをノイズとして棄却する閾値(ティック)。
 // クロック源(TCXO or HSIフォールバック)が確定した後、main()冒頭で設定される。
 static uint32_t s_tim2TickHz    = 0;
@@ -697,6 +703,21 @@ static void PvdInit(void)
     NVIC_Init(&nvicInit);
 }
 
+// 計測を始めた後で動かす。SWIO_WINDOW_MSの書き込み窓やTCXOエラーのループでは動かさない
+// (IWDGはリセットでしか止まらないので、エラーのループで動かすと再起動を繰り返すだけになる)。
+static void WatchdogInit(void)
+{
+    RCC_LSICmd(ENABLE);
+    while (RCC_GetFlagStatus(RCC_FLAG_LSIRDY) == RESET)
+    {
+    }
+    IWDG_WriteAccessCmd(IWDG_WriteAccess_Enable);
+    IWDG_SetPrescaler(IWDG_Prescaler_128);
+    IWDG_SetReload(WATCHDOG_MS); // 1カウント≒1ms。上限4095
+    IWDG_ReloadCounter();
+    IWDG_Enable();
+}
+
 int main(void)
 {
     CaptureResetCause(); // 他の初期化より前に読む
@@ -744,6 +765,7 @@ int main(void)
     Tim2CaptureInit();
     SendBootAnnounce();
     PvdInit();
+    WatchdogInit();
 
     while (1)
     {
@@ -812,6 +834,7 @@ int main(void)
             st.lco = lastCaptureSnapshot;
             st.hp  = havePrevSnapshot;
             SendStatus(&st);
+            IWDG_ReloadCounter();
             s_lastStatusOverflow = overflowSnapshot;
         }
     }
