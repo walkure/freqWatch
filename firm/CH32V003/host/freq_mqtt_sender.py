@@ -55,6 +55,7 @@ class Config:
     device: str
     baud: int
     serial_retry_sec: float
+    serial_idle_reopen_sec: float
     mqtt_host: str
     mqtt_port: int
     mqtt_username: Optional[str]
@@ -80,6 +81,7 @@ def load_config(path: str) -> Config:
         device=s["device"],
         baud=int(s.get("baud", 74880)),
         serial_retry_sec=float(s.get("retry_sec", 1)),
+        serial_idle_reopen_sec=float(s.get("idle_reopen_sec", 30)),
         mqtt_host=m["host"],
         mqtt_port=int(m.get("port", 1883)),
         mqtt_username=m.get("username") or None,
@@ -138,6 +140,8 @@ class SerialReader(threading.Thread):
         self.last_tcxo: Optional[Tuple[float, TcxoError]] = None
         self.last_nosig: Optional[Tuple[float, NoSignalError]] = None
         self._failing = False
+        self._idle = False  # 無受信で開き直している最中(ログを最初の1回だけ出すため)
+        self.idle_reopens = 0  # 無受信で開き直した回数(起動後の累計)
         self.raw_log = None  # 試験用: 受け取った行をそのまま書き出すファイル(--raw-log)
         self.raw_log_real = False  # Trueなら単調時計の代わりに実時刻(エポック秒)を書く(--raw-log-clock real)
 
@@ -151,12 +155,27 @@ class SerialReader(threading.Thread):
                 log.info("serial opened: %s @%d", self.cfg.device, self.cfg.baud)
                 self._failing = False
                 buf = b""
+                last_rx = time.monotonic()
                 while not self.stop.is_set():
                     # 届いている分だけ読む(無ければ1バイト目が来た時点で戻る)。read(256)のように多めに
                     # 指定すると1行(約15バイト)ではタイムアウトまで待ち、届いた時刻が最大1秒遅れて記録される
                     chunk = port.read(max(1, port.in_waiting))
                     if not chunk:
+                        # CH32V003は信号が無くてもS行を約1秒ごとに送るので、長く何も来ないのは
+                        # CH32V003かUSB UARTが止まったとき。ポートを開き直す(USB UARTが初期化し直される)
+                        idle = time.monotonic() - last_rx
+                        if self.cfg.serial_idle_reopen_sec > 0 and idle >= self.cfg.serial_idle_reopen_sec:
+                            if not self._idle:
+                                log.warning("serial: nothing received for %.0fs, reopening (every %gs while silent)",
+                                            idle, self.cfg.serial_idle_reopen_sec)
+                            self._idle = True
+                            self.idle_reopens += 1
+                            break
                         continue
+                    last_rx = time.monotonic()
+                    if self._idle:
+                        log.info("serial: receiving again (idle reopens since start: %d)", self.idle_reopens)
+                        self._idle = False
                     buf += chunk
                     while b"\n" in buf:
                         raw, buf = buf.split(b"\n", 1)
@@ -436,6 +455,8 @@ class Sender:
                       "lerr": st.line_errors, "uovf": 0, "uerr": 0, "rej": st.rejected_total,
                       "tcxo": st.tcxo_errors, "nosig": st.no_signal_errors, "boot": st.boots, "clk": st.boot_clk,
                       "icf": st.boot_icf, "target": st.boot_target, "rst": st.boot_rst, "pvd": st.pvd_total}
+            # ESP8266には無い項目: 何も届かずシリアルポートを開き直した回数(起動後の累計)
+            status["sro"] = r.idle_reopens
 
         if self.pending_boot:
             seen, b = self.pending_boot

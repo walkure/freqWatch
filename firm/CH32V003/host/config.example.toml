@@ -18,6 +18,9 @@ device = "/dev/serial/by-id/usb-FTDI_FT231X_USB_UART_XXXXXXXX-if00-port0"
 baud = 74880
 # 開けない・抜けたときに開き直す間隔(秒)。挿し直したとき、欠けるのはおおよそ「抜いていた時間+この間隔」
 retry_sec = 1
+# これだけの秒数なにも届かなければポートを開き直す(CH32V003は信号が無くても約1秒ごとにS行を送るので、
+# 長い無受信はCH32V003かUSB UARTが止まったとき)。0で無効
+idle_reopen_sec = 30
 
 [mqtt]
 # WireGuardトンネルの向こうのブローカー
