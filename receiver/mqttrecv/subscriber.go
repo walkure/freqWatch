@@ -14,6 +14,13 @@ import (
 
 type ReceiveCallback func(place string, datum *databin.FreqDatum)
 
+// BootCallback is called for each "ch32v_boot" event on a place's /error
+// topic: the CH32V003 sensor MCU restarted. epoch is when the sender first
+// saw the BOOT line, rst its reset cause as sent (e.g. "por", "iwdg",
+// "pin+iwdg"; empty if the BOOT line had none). The same event can arrive
+// more than once (QoS1 redelivery); de-duplicating is up to the callee.
+type BootCallback func(place string, epoch int64, rst string)
+
 const (
 	// defaultConnectRetryInterval matches the 5 s reconnect interval of the
 	// (now removed) AVR-side Python publisher, so recovery behaviour is
@@ -49,7 +56,10 @@ type Config struct {
 type Subscriber struct {
 	cfg      Config
 	callback ReceiveCallback
-	client   mqtt.Client
+	// bootCallback, if set (OnCh32vBoot, before Start), receives
+	// "ch32v_boot" events from the /error topics.
+	bootCallback BootCallback
+	client       mqtt.Client
 
 	// unknownMu guards unknownSeen, the devices already logged as not in
 	// cfg.Places, so an unlisted sensor publishing every second logs once.
@@ -108,6 +118,11 @@ func (s *Subscriber) Start() error {
 	return nil
 }
 
+// OnCh32vBoot registers cb for "ch32v_boot" events. Call it before Start.
+func (s *Subscriber) OnCh32vBoot(cb BootCallback) {
+	s.bootCallback = cb
+}
+
 func (s *Subscriber) connectRetryInterval() time.Duration {
 	if s.cfg.ConnectRetryInterval > 0 {
 		return s.cfg.ConnectRetryInterval
@@ -148,8 +163,12 @@ func (s *Subscriber) onConnect(c mqtt.Client) {
 }
 
 func (s *Subscriber) onMessage(_ mqtt.Client, msg mqtt.Message) {
+	if device, ok := errorTopicDevice(s.cfg.TopicPrefix, msg.Topic()); ok {
+		s.onError(device, msg)
+		return
+	}
 	if isAuxiliaryTopic(s.cfg.TopicPrefix, msg.Topic()) {
-		return // not a frequency reading; not consumed (yet)
+		return // status: not a frequency reading; not consumed (yet)
 	}
 
 	device, ok := deviceFromTopic(s.cfg.TopicPrefix, msg.Topic())
@@ -173,6 +192,54 @@ func (s *Subscriber) onMessage(_ mqtt.Client, msg mqtt.Message) {
 	if s.callback != nil {
 		s.callback(place.ID, datum)
 	}
+}
+
+// onError handles <prefix><device>/error. Only "ch32v_boot" is consumed (for
+// /metrics); the other types (tcxo_lock_failed, no_zerocross_signal) repeat
+// about once a second while the condition lasts and are ignored for now.
+// Unknown devices are dropped silently: their readings are already logged
+// once by logUnknownDevice.
+func (s *Subscriber) onError(device string, msg mqtt.Message) {
+	if s.bootCallback == nil {
+		return
+	}
+	place, ok := s.cfg.Places[device]
+	if !ok {
+		return
+	}
+	ev, err := parseErrorPayload(msg.Payload(), time.Now())
+	if err != nil {
+		log.Printf("MQTT: invalid payload on topic %q: %v\n", msg.Topic(), err)
+		return
+	}
+	if ev.Type != "ch32v_boot" {
+		return
+	}
+	s.bootCallback(place.ID, ev.Epoch, ev.Rst)
+}
+
+// errorEvent is the part of an /error payload the receiver reads; see "MQTT
+// contract" in ../firm/ESP8266/CLAUDE.md for the rest.
+type errorEvent struct {
+	Epoch int64  `json:"t"`
+	Type  string `json:"type"`
+	Rst   string `json:"rst"`
+}
+
+// parseErrorPayload decodes an /error payload, applying the same bounds on t
+// as parsePayload.
+func parseErrorPayload(payload []byte, now time.Time) (*errorEvent, error) {
+	var ev errorEvent
+	if err := json.Unmarshal(payload, &ev); err != nil {
+		return nil, err
+	}
+	if ev.Epoch < minEpoch {
+		return nil, fmt.Errorf("epoch too old: %d", ev.Epoch)
+	}
+	if limit := now.Add(maxFutureSkew).Unix(); ev.Epoch > limit {
+		return nil, fmt.Errorf("epoch %d is more than %s ahead of now", ev.Epoch, maxFutureSkew)
+	}
+	return &ev, nil
 }
 
 func (s *Subscriber) logUnknownDevice(device, topic string) {
@@ -211,6 +278,14 @@ func isAuxiliaryTopic(prefix, topic string) bool {
 		}
 	}
 	return false
+}
+
+// errorTopicDevice returns the device of a topic <prefix><device>/error.
+func errorTopicDevice(prefix, topic string) (string, bool) {
+	if !strings.HasSuffix(topic, "/error") {
+		return "", false
+	}
+	return deviceFromTopic(prefix, strings.TrimSuffix(topic, "/error"))
 }
 
 // deviceFromTopic extracts the device ID from a topic of the form

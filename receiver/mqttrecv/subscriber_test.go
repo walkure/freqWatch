@@ -1,6 +1,7 @@
 package mqttrecv
 
 import (
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -153,4 +154,52 @@ func Test_onMessage_placeTable(t *testing.T) {
 	if !reflect.DeepEqual(received, want) {
 		t.Errorf("received %+v, want %+v", received, want)
 	}
+}
+
+func Test_onMessage_ch32vBoot(t *testing.T) {
+	type boot struct {
+		place string
+		epoch int64
+		rst   string
+	}
+	var boots []boot
+	var readings int
+	s := NewSubscriber(Config{
+		TopicPrefix: "power/freq/",
+		Places:      Places{"esp-a": {ID: "kyoto", Nominal: 60}},
+	}, func(string, *databin.FreqDatum) { readings++ })
+	s.OnCh32vBoot(func(place string, epoch int64, rst string) {
+		boots = append(boots, boot{place, epoch, rst})
+	})
+
+	now := time.Now().Unix()
+	for _, m := range []struct{ topic, payload string }{
+		{"power/freq/esp-a/error", fmt.Sprintf(`{"t":%d,"type":"ch32v_boot","detail":12000000,"icf":15,"target":0,"rst":"iwdg"}`, now)},
+		{"power/freq/esp-a/error", fmt.Sprintf(`{"t":%d,"type":"ch32v_boot","detail":12000000,"icf":15,"target":0}`, now+1)}, // no rst
+		{"power/freq/esp-a/error", fmt.Sprintf(`{"t":%d,"type":"no_zerocross_signal","detail":0}`, now)},                     // other type: ignored
+		{"power/freq/esp-a/error", `{"t":3600,"type":"ch32v_boot","rst":"por"}`},                                             // clock not set: dropped
+		{"power/freq/esp-a/error", `not json`},                                                     // dropped
+		{"power/freq/other/error", fmt.Sprintf(`{"t":%d,"type":"ch32v_boot","rst":"por"}`, now)},   // not in table
+		{"power/freq/esp-a/x/error", fmt.Sprintf(`{"t":%d,"type":"ch32v_boot","rst":"por"}`, now)}, // nested: not an error topic
+		{"power/freq/esp-a/status", `{"t":1,"up":1}`},                                              // status: ignored
+	} {
+		s.onMessage(nil, fakeMessage{topic: m.topic, payload: []byte(m.payload)})
+	}
+
+	want := []boot{{"kyoto", now, "iwdg"}, {"kyoto", now + 1, ""}}
+	if !reflect.DeepEqual(boots, want) {
+		t.Errorf("boots %+v, want %+v", boots, want)
+	}
+	if readings != 0 {
+		t.Errorf("%d error/status messages were passed on as readings", readings)
+	}
+}
+
+func Test_onMessage_ch32vBootWithoutCallback(t *testing.T) {
+	s := NewSubscriber(Config{
+		TopicPrefix: "power/freq/",
+		Places:      Places{"esp-a": {ID: "kyoto", Nominal: 60}},
+	}, nil)
+	// Must not panic with no boot callback registered.
+	s.onMessage(nil, fakeMessage{topic: "power/freq/esp-a/error", payload: []byte(`{"t":1723200000,"type":"ch32v_boot"}`)})
 }
