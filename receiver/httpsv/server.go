@@ -50,6 +50,8 @@ func NewServer(cfg Config) (*Server, error) {
 	notifier := NewNotificationHandler()
 	dumper := NewDumperHandler(cfg.DumpBin)
 	openmetrics := NewOpenMetricsHandler(cfg.MetricBin)
+	health := newDeviceHealth(placeIDs(cfg.MQTT.Places))
+	openmetrics.health = health
 
 	liveGate := newEpochGate()
 
@@ -61,11 +63,13 @@ func NewServer(cfg Config) (*Server, error) {
 			notifier.Notify(place, datum)
 		}
 		openmetrics.Update(place, datum)
+		health.reading(place, datum.Epoch)
 
 		//log.Printf("place:%s freq:%f ts:%+v\n", place, datum.Freq, datum.Epoch)
 	}
 
 	sub := mqttrecv.NewSubscriber(cfg.MQTT, callback)
+	sub.OnCh32vBoot(health.boot)
 	if err := sub.Start(); err != nil {
 		return nil, fmt.Errorf("failed to start MQTT subscriber: %w", err)
 	}
@@ -87,6 +91,16 @@ func NewServer(cfg Config) (*Server, error) {
 		sub:        sub,
 		notifier:   notifier,
 	}, nil
+}
+
+// placeIDs lists the place IDs of the table, for the health metrics to
+// cover every configured place from startup.
+func placeIDs(places mqttrecv.Places) []string {
+	ids := make([]string, 0, len(places))
+	for _, p := range places {
+		ids = append(ids, p.ID)
+	}
+	return ids
 }
 
 // serverTimeouts bound how long one HTTP client can hold a connection

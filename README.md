@@ -100,6 +100,33 @@ WantedBy=multi-user.target
 
 このとき、平均は時刻`t`が現在から10分以内のデータで取ります(同じ`t`の重複は1回と数えます)。区間はクエリパラメタ`window`(秒)で変えられます(例: `window: ['60']`)。区間内にデータの無いplaceは出力しないので、センサーが止まると古い平均を出し続けずに系列が途切れます。区間は`METRIC_BUFFER`に入っている分を超えられないので、長くするときは`METRIC_BUFFER`も合わせて大きくしてください。
 
+#### 機器の監視用の値
+
+どちらのモードでも、周波数の後に機器の状態を出します(`PLACES_FILE`にあるplaceは、まだ何も届いていなくても0で出ます)。値はreceiverを起動してからのもので、時刻は付けません。
+
+| 名前 | 種類 | 内容 |
+|---|---|---|
+| `power_freq_last_epoch_seconds{place}` | gauge | 受け取った値のうち一番新しい`t`。溜まり分や重複が後から届いても戻りません |
+| `power_freq_ch32v_boots_total{place}` | counter | errorトピックの`ch32v_boot`(CH32V003が起動し直した)の回数。同じ`t`の重複は1回と数えます |
+| `power_freq_ch32v_watchdog_boots_total{place}` | counter | そのうち`rst`に`iwdg`を含むもの(CH32V003がウォッチドッグで起動し直した) |
+
+センサーが止まっても、エラーも再起動も出さずに値が来なくなるだけのことがあるので(USB-UARTが止まったときなど)、止まったことは`power_freq_last_epoch_seconds`で見ます。知らせる仕組みはreceiverには無いので、スクレイプする側で決めます。vmalert・Prometheusのルールの例:
+
+```yaml
+groups:
+  - name: freqwatch
+    rules:
+      - alert: FreqSensorSilent
+        expr: time() - power_freq_last_epoch_seconds > 120
+        for: 1m
+      - alert: FreqCh32vWatchdogReset
+        expr: increase(power_freq_ch32v_watchdog_boots_total[15m]) > 0
+      - alert: FreqCh32vRestarted
+        expr: increase(power_freq_ch32v_boots_total[15m]) > 0
+```
+
+receiverが止まっている間の`ch32v_boot`は、再起動後にブローカーの溜まり分として届いて数えられます。receiver自体が止まったことは、スクレイプ側の`up`で見てください。
+
 
 ### MQTTブローカーの操作
 

@@ -21,6 +21,9 @@ type openmetriucsHandler struct {
 	// flushMu serializes flush scrapes from render to drop, so two at once
 	// never serve the same samples. Update does not take it.
 	flushMu sync.Mutex
+	// health, if set, is written after the power_freq samples in both
+	// modes (it has its own lock).
+	health *deviceHealth
 }
 
 // defaultAverageWindow is the mode=average window unless ?window=<seconds>
@@ -55,6 +58,7 @@ func (h *openmetriucsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		h.mu.RLock()
 		h.sendAverageMetrics(&buf, window)
 		h.mu.RUnlock()
+		h.writeHealth(&buf)
 		w.Write(buf.Bytes())
 
 	case "all":
@@ -66,6 +70,7 @@ func (h *openmetriucsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		h.mu.RLock()
 		served := h.sendAllMetrics(&buf)
 		h.mu.RUnlock()
+		h.writeHealth(&buf)
 
 		err := writeAndFlush(w, buf.Bytes())
 		if !flush {
@@ -86,6 +91,12 @@ func (h *openmetriucsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 
 	default:
 		panic("unknown mode:" + mode)
+	}
+}
+
+func (h *openmetriucsHandler) writeHealth(w io.Writer) {
+	if h.health != nil {
+		h.health.write(w)
 	}
 }
 

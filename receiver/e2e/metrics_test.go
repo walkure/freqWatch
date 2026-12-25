@@ -44,3 +44,46 @@ func TestE2E_Metrics_AllMode(t *testing.T) {
 		t.Fatalf("timed out waiting for metrics line %q; last body=%q", want, body)
 	}
 }
+
+// A ch32v_boot event on <prefix><device>/error and a reading on the device's
+// frequency topic show up as the health metrics, under the place's ID.
+func TestE2E_Metrics_Health(t *testing.T) {
+	broker := startTestBroker(t)
+	base := startTestServer(t, broker)
+	pub := newTestPublisher(t, broker)
+
+	now := time.Now().Unix()
+	publishRaw(t, pub, topicPrefix+"dev-renamed/error",
+		[]byte(fmt.Sprintf(`{"t":%d,"type":"ch32v_boot","detail":12000000,"icf":15,"target":0,"rst":"iwdg"}`, now)))
+	publishDatum(t, pub, "dev-renamed", databin.FreqDatum{Epoch: now, Freq: 60.001})
+
+	wants := []string{
+		`power_freq_ch32v_boots_total{place="renamed"} 1`,
+		`power_freq_ch32v_watchdog_boots_total{place="renamed"} 1`,
+		fmt.Sprintf(`power_freq_last_epoch_seconds{place="renamed"} %d`, now),
+		// configured places with nothing received yet are listed too
+		`power_freq_last_epoch_seconds{place="osaka"} 0`,
+	}
+	var body string
+	ok := waitFor(t, 5*time.Second, func() bool {
+		resp, err := http.Get(base + "/metrics?mode=all")
+		if err != nil {
+			return false
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return false
+		}
+		body = string(b)
+		for _, w := range wants {
+			if !strings.Contains(body, w) {
+				return false
+			}
+		}
+		return true
+	})
+	if !ok {
+		t.Fatalf("timed out waiting for %q; last body=%q", wants, body)
+	}
+}
