@@ -125,8 +125,9 @@ func (m fakeMessage) Payload() []byte { return m.payload }
 
 func Test_onMessage_placeTable(t *testing.T) {
 	type got struct {
-		place string
-		datum databin.FreqDatum
+		place  string
+		device string
+		datum  databin.FreqDatum
 	}
 	var received []got
 	s := NewSubscriber(Config{
@@ -135,8 +136,8 @@ func Test_onMessage_placeTable(t *testing.T) {
 			"esp-a":  {ID: "kyoto", Nominal: 60},
 			"pc817b": {ID: "tokyo", Nominal: 50},
 		},
-	}, func(place string, datum *databin.FreqDatum) {
-		received = append(received, got{place, *datum})
+	}, func(place, device string, datum *databin.FreqDatum) {
+		received = append(received, got{place, device, *datum})
 	})
 
 	for _, m := range []struct{ topic, payload string }{
@@ -152,8 +153,8 @@ func Test_onMessage_placeTable(t *testing.T) {
 	}
 
 	want := []got{
-		{"kyoto", databin.FreqDatum{Epoch: 1723200100, Freq: 60.01}},
-		{"tokyo", databin.FreqDatum{Epoch: 1723200101, Freq: 49.99}},
+		{"kyoto", "esp-a", databin.FreqDatum{Epoch: 1723200100, Freq: 60.01}},
+		{"tokyo", "pc817b", databin.FreqDatum{Epoch: 1723200101, Freq: 49.99}},
 	}
 	if !reflect.DeepEqual(received, want) {
 		t.Errorf("received %+v, want %+v", received, want)
@@ -171,9 +172,13 @@ func Test_onMessage_auxiliary(t *testing.T) {
 	s := NewSubscriber(Config{
 		TopicPrefix: "power/freq/",
 		Places:      Places{"esp-a": {ID: "kyoto", Nominal: 60}},
-	}, func(string, *databin.FreqDatum) { readings++ })
-	s.OnStatus(func(place string, msg *AuxMessage) { gots = append(gots, got{"status", place, *msg}) })
-	s.OnError(func(place string, msg *AuxMessage) { gots = append(gots, got{"error", place, *msg}) })
+	}, func(string, string, *databin.FreqDatum) { readings++ })
+	s.OnStatus(func(place, device string, msg *AuxMessage) {
+		gots = append(gots, got{"status", place + "/" + device, *msg})
+	})
+	s.OnError(func(place, device string, msg *AuxMessage) {
+		gots = append(gots, got{"error", place + "/" + device, *msg})
+	})
 
 	now := time.Now().Unix()
 	for _, m := range []struct{ topic, payload string }{
@@ -194,13 +199,13 @@ func Test_onMessage_auxiliary(t *testing.T) {
 	}
 
 	want := []got{
-		{"error", "kyoto", AuxMessage{Epoch: now, Type: "ch32v_boot",
+		{"error", "kyoto/esp-a", AuxMessage{Epoch: now, Type: "ch32v_boot",
 			Numbers: map[string]string{"detail": "12000000", "icf": "15", "target": "0"},
 			Strings: map[string]string{"rst": "iwdg"}}},
-		{"error", "kyoto", AuxMessage{Epoch: now + 1, Type: "no_zerocross_signal",
+		{"error", "kyoto/esp-a", AuxMessage{Epoch: now + 1, Type: "no_zerocross_signal",
 			Numbers: map[string]string{"detail": "0", "sc": "3", "th": "2"},
 			Strings: map[string]string{}}},
-		{"status", "kyoto", AuxMessage{Epoch: now,
+		{"status", "kyoto/esp-a", AuxMessage{Epoch: now,
 			Numbers: map[string]string{"up": "120", "tdif": "-35", "big": "18446744073709551615"},
 			Strings: map[string]string{"rst": "por"}}},
 	}

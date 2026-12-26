@@ -61,7 +61,7 @@ func TestSubscriber_PersistentSessionBacklog(t *testing.T) {
 		// under parallel test load (see loopbackRetry in e2e/helpers_test.go).
 		ConnectRetryInterval: 200 * time.Millisecond,
 	}
-	callback := func(_ string, d *databin.FreqDatum) {
+	callback := func(_, _ string, d *databin.FreqDatum) {
 		mu.Lock()
 		defer mu.Unlock()
 		seen[d.Epoch] = true

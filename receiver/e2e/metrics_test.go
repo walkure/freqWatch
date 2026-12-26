@@ -65,23 +65,24 @@ func TestE2E_Metrics_Health(t *testing.T) {
 	publishDatum(t, pub, "dev-renamed", databin.FreqDatum{Epoch: now, Freq: 60.001})
 
 	waitForMetrics(t, base,
-		`power_freq_ch32v_boots_total{place="renamed"} 1`,
-		`power_freq_ch32v_watchdog_boots_total{place="renamed"} 1`,
-		`power_freq_error_info{place="renamed",type="ch32v_boot",key="rst",value="iwdg"} 1`,
-		fmt.Sprintf(`power_freq_last_epoch_seconds{place="renamed"} %d`, now),
-		fmt.Sprintf(`power_freq_status_epoch_seconds{place="renamed"} %d`, now),
-		`power_freq_status{place="renamed",key="pvd"} 2`,
-		`power_freq_status_info{place="renamed",key="rst",value="por"} 1`,
+		`power_freq_ch32v_boots_total{place="renamed",device="dev-renamed"} 1`,
+		`power_freq_ch32v_watchdog_boots_total{place="renamed",device="dev-renamed"} 1`,
+		`power_freq_error_info{place="renamed",device="dev-renamed",type="ch32v_boot",key="rst",value="iwdg"} 1`,
+		fmt.Sprintf(`power_freq_last_epoch_seconds{place="renamed",device="dev-renamed"} %d`, now),
+		fmt.Sprintf(`power_freq_status_epoch_seconds{place="renamed",device="dev-renamed"} %d`, now),
+		`power_freq_status{place="renamed",device="dev-renamed",key="pvd"} 2`,
+		`power_freq_status_info{place="renamed",device="dev-renamed",key="rst",value="por"} 1`,
+		`power_freq_source_active{place="renamed",device="dev-renamed"} 1`,
 		// configured places with nothing received yet are listed too
-		`power_freq_last_epoch_seconds{place="osaka"} 0`,
+		`power_freq_last_epoch_seconds{place="osaka",device="osaka"} 0`,
 	)
 
 	publishRaw(t, pub, topicPrefix+"dev-renamed/error",
 		[]byte(fmt.Sprintf(`{"t":%d,"type":"no_zerocross_signal","detail":0,"sc":3,"th":2}`, now+1)))
 	waitForMetrics(t, base,
-		`power_freq_error_events_total{place="renamed",type="no_zerocross_signal"} 1`,
-		`power_freq_error{place="renamed",type="no_zerocross_signal",key="sc"} 3`,
-		`power_freq_ch32v_boots_total{place="renamed"} 1`,
+		`power_freq_error_events_total{place="renamed",device="dev-renamed",type="no_zerocross_signal"} 1`,
+		`power_freq_error{place="renamed",device="dev-renamed",type="no_zerocross_signal",key="sc"} 3`,
+		`power_freq_ch32v_boots_total{place="renamed",device="dev-renamed"} 1`,
 	)
 }
 

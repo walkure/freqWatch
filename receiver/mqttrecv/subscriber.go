@@ -13,7 +13,10 @@ import (
 	"github.com/walkure/freqWatch/databin"
 )
 
-type ReceiveCallback func(place string, datum *databin.FreqDatum)
+// ReceiveCallback is called for each valid reading of a configured device:
+// place is the place ID it is recorded as, device the topic segment it came
+// from (a place can have several devices, see Places.Sources).
+type ReceiveCallback func(place, device string, datum *databin.FreqDatum)
 
 // AuxCallback is called for each message on a configured place's /status
 // or /error topic (see "MQTT contract" in ../firm/ESP8266/CLAUDE.md; the
@@ -21,7 +24,7 @@ type ReceiveCallback func(place string, datum *databin.FreqDatum)
 // more than once (QoS1 redelivery), an /error backlog can arrive after the
 // newer events, and every (re)subscribe delivers the retained, possibly old,
 // /status again: de-duplicating and ordering by Epoch is up to the callee.
-type AuxCallback func(place string, msg *AuxMessage)
+type AuxCallback func(place, device string, msg *AuxMessage)
 
 // AuxMessage is a decoded /status or /error payload: a flat JSON object with
 // "t" (epoch seconds), for /error "type", and any other fields.
@@ -215,7 +218,7 @@ func (s *Subscriber) onMessage(_ mqtt.Client, msg mqtt.Message) {
 	}
 
 	if s.callback != nil {
-		s.callback(place.ID, datum)
+		s.callback(place.ID, device, datum)
 	}
 }
 
@@ -235,7 +238,7 @@ func (s *Subscriber) onAux(device string, msg mqtt.Message, cb AuxCallback) {
 		log.Printf("MQTT: invalid payload on topic %q: %v\n", msg.Topic(), err)
 		return
 	}
-	cb(place.ID, aux)
+	cb(place.ID, device, aux)
 }
 
 // parseAuxPayload decodes a /status or /error payload, applying the same

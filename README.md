@@ -23,6 +23,13 @@ receiverディレクトリに移動して ``` go build ```
 
 place名(`/dump?place=`・`/metrics`のplaceラベル・`/ws`の`p`)はファームが送るトピック末尾をそのまま使わず、`PLACES_FILE`の表で機器IDから引きます。表に無い機器のデータは捨てます。周波数は表に書いた公称値(50/60Hz)の±5Hzを外れると捨てます。時刻`t`が2020-01-01より前、またはreceiverの時計より5分以上先の値も捨てます(ミリ秒で送られた値や時計の狂った機器の値。過去方向は、receiver停止中にブローカーに溜まった分を受け取るため、それ以外の制限を設けていません)。place名は`receiver/html/index.html`の`place_id`と揃えてください。
 
+1つのplaceを複数の機器で測っている場合は、`devices = ["kyoto", "kyoto-esp32"]`のように優先順に並べると、プライマリ(先頭)の値が止まったときだけ次の機器の値を使います。
+
+- 上位の機器の値が10秒途切れたら、次の機器に切り替えます。途切れていた10秒間も、次の機器の値でさかのぼって埋めます。それより短い途切れは埋めません(機器ごとの値の差で、グラフにひげが出るため)。
+- 上位の機器が戻ったら、まだ記録していない秒から上位の機器に戻します。戻った機器がブローカー越しに送ってくる溜まり分のうち、下位の機器で記録済みの秒は捨てます。1つの秒に記録する値はいつも1つで、`/metrics`・`/dump`・`/ws`とも同じです。
+- 判定は値の時刻`t`だけで行います。receiverを再起動した直後は、下位の機器の値が先に届いても、プライマリを10秒待ちます。
+- 今どの機器の値を使っているかは、`/metrics`の`power_freq_source_active`で分かります。
+
 周波数情報の受信はMQTT subscribeのみに対応しています(旧HTTP+MD5署名方式の`/frecv`エンドポイントは廃止)。送信側(ファーム)がまだHTTP方式のままの場合は先にMQTT publishへ移行してください。トピック/ペイロードの契約はESP8266ファーム(`firm/ESP8266/src/MqttUplink.cpp`)・CH32V003のPython送信(`firm/CH32V003/host/freq_mqtt_sender.py`)と共通で、トピック`power/freq/<place>`にJSON `{"t":<epoch秒>,"f":<周波数>}`をQoS1・retain=trueでpublishする形式です。
 
 ### nginx
@@ -102,11 +109,12 @@ WantedBy=multi-user.target
 
 #### 機器の監視用の値
 
-どちらのモードでも、周波数の後に機器の状態を出します(`PLACES_FILE`にあるplaceは、まだ何も届いていなくても0で出ます)。値はreceiverを起動してからのもので、時刻は付けません。
+どちらのモードでも、周波数の後に機器の状態を出します。機器ごとに`place`(place名)と`device`(機器ID)のラベルが付きます(下の表では`device`を省いています)。`PLACES_FILE`にある機器は、まだ何も届いていなくても0で出ます。値はreceiverを起動してからのもので、時刻は付けません。
 
 | 名前 | 種類 | 内容 |
 |---|---|---|
-| `power_freq_last_epoch_seconds{place}` | gauge | 受け取った値のうち一番新しい`t`。溜まり分や重複が後から届いても戻りません |
+| `power_freq_last_epoch_seconds{place}` | gauge | 機器から受け取った値のうち一番新しい`t`。溜まり分や重複が後から届いても戻りません。複数の機器があるplaceでは、使っていない機器の値も数えます |
+| `power_freq_source_active{place}` | gauge | そのplaceで、一番新しく記録した値を送ってきた機器なら1、ほかの機器は0 |
 | `power_freq_ch32v_boots_total{place}` | counter | errorトピックの`ch32v_boot`(CH32V003が起動し直した)の回数。同じ`t`の重複は1回と数えます |
 | `power_freq_ch32v_watchdog_boots_total{place}` | counter | そのうち`rst`に`iwdg`を含むもの(CH32V003がウォッチドッグで起動し直した) |
 | `power_freq_status_epoch_seconds{place}` | gauge | 受け取ったstatusのうち一番新しいものの`t` |

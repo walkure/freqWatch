@@ -33,8 +33,11 @@ const topicPrefix = "power/freq/"
 // testPlaces is the receiver's device -> place table in every e2e test. Most
 // entries map a device to a place of the same name so tests can publish and
 // read back with one name; "dev-renamed" checks that the table, not the
-// topic, decides the place name.
+// topic, decides the place name; "dual-p"/"dual-s" are the primary and the
+// fallback of one place.
 var testPlaces = mqttrecv.Places{
+	"dual-p":      {ID: "dual", Nominal: 60, Priority: 0},
+	"dual-s":      {ID: "dual", Nominal: 60, Priority: 1},
 	"tokyo":       {ID: "tokyo", Nominal: 50},
 	"osaka":       {ID: "osaka", Nominal: 60},
 	"stress":      {ID: "stress", Nominal: 50},
