@@ -1,6 +1,7 @@
 package mqttrecv
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -14,12 +15,27 @@ import (
 
 type ReceiveCallback func(place string, datum *databin.FreqDatum)
 
-// BootCallback is called for each "ch32v_boot" event on a place's /error
-// topic: the CH32V003 sensor MCU restarted. epoch is when the sender first
-// saw the BOOT line, rst its reset cause as sent (e.g. "por", "iwdg",
-// "pin+iwdg"; empty if the BOOT line had none). The same event can arrive
-// more than once (QoS1 redelivery); de-duplicating is up to the callee.
-type BootCallback func(place string, epoch int64, rst string)
+// AuxCallback is called for each message on a configured place's /status
+// or /error topic (see "MQTT contract" in ../firm/ESP8266/CLAUDE.md; the
+// ESP32 firmware sends its own set of fields). The same message can arrive
+// more than once (QoS1 redelivery), an /error backlog can arrive after the
+// newer events, and every (re)subscribe delivers the retained, possibly old,
+// /status again: de-duplicating and ordering by Epoch is up to the callee.
+type AuxCallback func(place string, msg *AuxMessage)
+
+// AuxMessage is a decoded /status or /error payload: a flat JSON object with
+// "t" (epoch seconds), for /error "type", and any other fields.
+type AuxMessage struct {
+	Epoch int64
+	// Type is the "type" field (the error type on /error; empty if absent).
+	Type string
+	// Numbers holds the numeric fields other than "t", as the JSON number
+	// text that was sent (so integers beyond 2^53 are not rounded).
+	Numbers map[string]string
+	// Strings holds the string fields other than "type". Fields of any
+	// other JSON type (bool, null, object, array) are left out.
+	Strings map[string]string
+}
 
 const (
 	// defaultConnectRetryInterval matches the 5 s reconnect interval of the
@@ -56,10 +72,11 @@ type Config struct {
 type Subscriber struct {
 	cfg      Config
 	callback ReceiveCallback
-	// bootCallback, if set (OnCh32vBoot, before Start), receives
-	// "ch32v_boot" events from the /error topics.
-	bootCallback BootCallback
-	client       mqtt.Client
+	// statusCallback and errorCallback, if set (OnStatus/OnError, before
+	// Start), receive the /status and /error messages of configured places.
+	statusCallback AuxCallback
+	errorCallback  AuxCallback
+	client         mqtt.Client
 
 	// unknownMu guards unknownSeen, the devices already logged as not in
 	// cfg.Places, so an unlisted sensor publishing every second logs once.
@@ -118,9 +135,15 @@ func (s *Subscriber) Start() error {
 	return nil
 }
 
-// OnCh32vBoot registers cb for "ch32v_boot" events. Call it before Start.
-func (s *Subscriber) OnCh32vBoot(cb BootCallback) {
-	s.bootCallback = cb
+// OnStatus registers cb for /status messages. Call it before Start.
+func (s *Subscriber) OnStatus(cb AuxCallback) {
+	s.statusCallback = cb
+}
+
+// OnError registers cb for /error messages (every type, including
+// "ch32v_boot"). Call it before Start.
+func (s *Subscriber) OnError(cb AuxCallback) {
+	s.errorCallback = cb
 }
 
 func (s *Subscriber) connectRetryInterval() time.Duration {
@@ -163,12 +186,14 @@ func (s *Subscriber) onConnect(c mqtt.Client) {
 }
 
 func (s *Subscriber) onMessage(_ mqtt.Client, msg mqtt.Message) {
-	if device, ok := errorTopicDevice(s.cfg.TopicPrefix, msg.Topic()); ok {
-		s.onError(device, msg)
+	if device, suffix, ok := auxiliaryTopicDevice(s.cfg.TopicPrefix, msg.Topic()); ok {
+		switch suffix {
+		case "/status":
+			s.onAux(device, msg, s.statusCallback)
+		case "/error":
+			s.onAux(device, msg, s.errorCallback)
+		}
 		return
-	}
-	if isAuxiliaryTopic(s.cfg.TopicPrefix, msg.Topic()) {
-		return // status: not a frequency reading; not consumed (yet)
 	}
 
 	device, ok := deviceFromTopic(s.cfg.TopicPrefix, msg.Topic())
@@ -194,52 +219,69 @@ func (s *Subscriber) onMessage(_ mqtt.Client, msg mqtt.Message) {
 	}
 }
 
-// onError handles <prefix><device>/error. Only "ch32v_boot" is consumed (for
-// /metrics); the other types (tcxo_lock_failed, no_zerocross_signal) repeat
-// about once a second while the condition lasts and are ignored for now.
-// Unknown devices are dropped silently: their readings are already logged
-// once by logUnknownDevice.
-func (s *Subscriber) onError(device string, msg mqtt.Message) {
-	if s.bootCallback == nil {
+// onAux decodes a /status or /error message of a configured place and hands
+// it to cb. Unknown devices are dropped silently: their readings are already
+// logged once by logUnknownDevice.
+func (s *Subscriber) onAux(device string, msg mqtt.Message, cb AuxCallback) {
+	if cb == nil {
 		return
 	}
 	place, ok := s.cfg.Places[device]
 	if !ok {
 		return
 	}
-	ev, err := parseErrorPayload(msg.Payload(), time.Now())
+	aux, err := parseAuxPayload(msg.Payload(), time.Now())
 	if err != nil {
 		log.Printf("MQTT: invalid payload on topic %q: %v\n", msg.Topic(), err)
 		return
 	}
-	if ev.Type != "ch32v_boot" {
-		return
-	}
-	s.bootCallback(place.ID, ev.Epoch, ev.Rst)
+	cb(place.ID, aux)
 }
 
-// errorEvent is the part of an /error payload the receiver reads; see "MQTT
-// contract" in ../firm/ESP8266/CLAUDE.md for the rest.
-type errorEvent struct {
-	Epoch int64  `json:"t"`
-	Type  string `json:"type"`
-	Rst   string `json:"rst"`
-}
-
-// parseErrorPayload decodes an /error payload, applying the same bounds on t
-// as parsePayload.
-func parseErrorPayload(payload []byte, now time.Time) (*errorEvent, error) {
-	var ev errorEvent
-	if err := json.Unmarshal(payload, &ev); err != nil {
+// parseAuxPayload decodes a /status or /error payload, applying the same
+// bounds on t as parsePayload.
+func parseAuxPayload(payload []byte, now time.Time) (*AuxMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(payload))
+	dec.UseNumber()
+	var fields map[string]any
+	if err := dec.Decode(&fields); err != nil {
 		return nil, err
 	}
-	if ev.Epoch < minEpoch {
-		return nil, fmt.Errorf("epoch too old: %d", ev.Epoch)
+	tNum, ok := fields["t"].(json.Number)
+	if !ok {
+		return nil, fmt.Errorf("no numeric t")
 	}
-	if limit := now.Add(maxFutureSkew).Unix(); ev.Epoch > limit {
-		return nil, fmt.Errorf("epoch %d is more than %s ahead of now", ev.Epoch, maxFutureSkew)
+	epoch, err := tNum.Int64()
+	if err != nil {
+		return nil, fmt.Errorf("t is not an integer: %v", err)
 	}
-	return &ev, nil
+	if epoch < minEpoch {
+		return nil, fmt.Errorf("epoch too old: %d", epoch)
+	}
+	if limit := now.Add(maxFutureSkew).Unix(); epoch > limit {
+		return nil, fmt.Errorf("epoch %d is more than %s ahead of now", epoch, maxFutureSkew)
+	}
+
+	aux := &AuxMessage{
+		Epoch:   epoch,
+		Numbers: make(map[string]string),
+		Strings: make(map[string]string),
+	}
+	for k, v := range fields {
+		switch v := v.(type) {
+		case json.Number:
+			if k != "t" {
+				aux.Numbers[k] = v.String()
+			}
+		case string:
+			if k == "type" {
+				aux.Type = v
+			} else {
+				aux.Strings[k] = v
+			}
+		}
+	}
+	return aux, nil
 }
 
 func (s *Subscriber) logUnknownDevice(device, topic string) {
@@ -258,34 +300,27 @@ func (s *Subscriber) Disconnect() {
 	}
 }
 
-// auxiliaryTopicSuffixes are the per-place subtopics the ESP8266 firmware
-// publishes next to the frequency topic (see "MQTT contract" in
+// auxiliaryTopicSuffixes are the per-place subtopics the firmware publishes
+// next to the frequency topic (see "MQTT contract" in
 // ../firm/ESP8266/CLAUDE.md): "/status" (retained, every 60 s) and "/error"
-// (CH32V003 error/boot events, ~1 Hz while an error persists). They arrive
-// because we subscribe to <prefix>#, and without this check every one of
-// them would be logged as an unparseable topic.
+// (error/boot events, ~1 Hz while an error persists). They arrive because we
+// subscribe to <prefix>#; a new subtopic must be added here (and handled in
+// onMessage), or every message on it is logged as an unparseable topic.
 var auxiliaryTopicSuffixes = []string{"/status", "/error"}
 
-// isAuxiliaryTopic reports whether topic is exactly <prefix><device><suffix>
-// for one of auxiliaryTopicSuffixes and a non-empty, un-nested device.
-func isAuxiliaryTopic(prefix, topic string) bool {
+// auxiliaryTopicDevice reports whether topic is exactly
+// <prefix><device><suffix> for one of auxiliaryTopicSuffixes and a
+// non-empty, un-nested device, and returns the device and suffix.
+func auxiliaryTopicDevice(prefix, topic string) (device, suffix string, ok bool) {
 	for _, suffix := range auxiliaryTopicSuffixes {
 		if !strings.HasSuffix(topic, suffix) {
 			continue
 		}
-		if _, ok := deviceFromTopic(prefix, strings.TrimSuffix(topic, suffix)); ok {
-			return true
+		if device, ok := deviceFromTopic(prefix, strings.TrimSuffix(topic, suffix)); ok {
+			return device, suffix, true
 		}
 	}
-	return false
-}
-
-// errorTopicDevice returns the device of a topic <prefix><device>/error.
-func errorTopicDevice(prefix, topic string) (string, bool) {
-	if !strings.HasSuffix(topic, "/error") {
-		return "", false
-	}
-	return deviceFromTopic(prefix, strings.TrimSuffix(topic, "/error"))
+	return "", "", false
 }
 
 // deviceFromTopic extracts the device ID from a topic of the form

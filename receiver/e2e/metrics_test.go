@@ -45,8 +45,9 @@ func TestE2E_Metrics_AllMode(t *testing.T) {
 	}
 }
 
-// A ch32v_boot event on <prefix><device>/error and a reading on the device's
-// frequency topic show up as the health metrics, under the place's ID.
+// /error events (ch32v_boot and others), a /status message and a reading on
+// the device's frequency topic show up as the health metrics, under the
+// place's ID.
 func TestE2E_Metrics_Health(t *testing.T) {
 	broker := startTestBroker(t)
 	base := startTestServer(t, broker)
@@ -55,12 +56,21 @@ func TestE2E_Metrics_Health(t *testing.T) {
 	now := time.Now().Unix()
 	publishRaw(t, pub, topicPrefix+"dev-renamed/error",
 		[]byte(fmt.Sprintf(`{"t":%d,"type":"ch32v_boot","detail":12000000,"icf":15,"target":0,"rst":"iwdg"}`, now)))
+	publishRaw(t, pub, topicPrefix+"dev-renamed/error",
+		[]byte(fmt.Sprintf(`{"t":%d,"type":"no_zerocross_signal","detail":0,"sc":3,"th":2}`, now)))
+	publishRaw(t, pub, topicPrefix+"dev-renamed/status",
+		[]byte(fmt.Sprintf(`{"t":%d,"up":120,"pvd":2,"rst":"por"}`, now)))
 	publishDatum(t, pub, "dev-renamed", databin.FreqDatum{Epoch: now, Freq: 60.001})
 
 	wants := []string{
 		`power_freq_ch32v_boots_total{place="renamed"} 1`,
 		`power_freq_ch32v_watchdog_boots_total{place="renamed"} 1`,
 		fmt.Sprintf(`power_freq_last_epoch_seconds{place="renamed"} %d`, now),
+		fmt.Sprintf(`power_freq_status_epoch_seconds{place="renamed"} %d`, now),
+		`power_freq_status{place="renamed",key="pvd"} 2`,
+		`power_freq_status_info{place="renamed",key="rst",value="por"} 1`,
+		`power_freq_error_events_total{place="renamed",type="no_zerocross_signal"} 1`,
+		`power_freq_error{place="renamed",type="no_zerocross_signal",key="sc"} 3`,
 		// configured places with nothing received yet are listed too
 		`power_freq_last_epoch_seconds{place="osaka"} 0`,
 	}

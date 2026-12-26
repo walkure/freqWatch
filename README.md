@@ -109,6 +109,13 @@ WantedBy=multi-user.target
 | `power_freq_last_epoch_seconds{place}` | gauge | 受け取った値のうち一番新しい`t`。溜まり分や重複が後から届いても戻りません |
 | `power_freq_ch32v_boots_total{place}` | counter | errorトピックの`ch32v_boot`(CH32V003が起動し直した)の回数。同じ`t`の重複は1回と数えます |
 | `power_freq_ch32v_watchdog_boots_total{place}` | counter | そのうち`rst`に`iwdg`を含むもの(CH32V003がウォッチドッグで起動し直した) |
+| `power_freq_status_epoch_seconds{place}` | gauge | 受け取ったstatusのうち一番新しいものの`t` |
+| `power_freq_status{place,key}` | gauge | その一番新しいstatusの数値の項目。`key`が項目名(`up`・`pvd`・`lwd`など) |
+| `power_freq_status_info{place,key,value}` | gauge | 同じく文字列の項目(`rst`など)。値は`value`ラベルに入り、数値は常に1 |
+| `power_freq_error_events_total{place,type}` | counter | errorトピックの種類ごとの回数。同じ`t`の重複は1回と数えます。エラーが続く間は約1秒に1回届くので、続いた秒数の目安になります |
+| `power_freq_error_last_epoch_seconds{place,type}` | gauge | その種類の一番新しいイベントの`t` |
+| `power_freq_error{place,type,key}` | gauge | その種類の一番新しいイベントの数値の項目(`no_zerocross_signal`の判定値`sc`・`th`など) |
+| `power_freq_error_info{place,type,key,value}` | gauge | 同じく文字列の項目(`ch32v_boot`の`rst`など)。数値は常に1 |
 
 センサーが止まっても、エラーも再起動も出さずに値が来なくなるだけのことがあるので(USB-UARTが止まったときなど)、止まったことは`power_freq_last_epoch_seconds`で見ます。知らせる仕組みはreceiverには無いので、スクレイプする側で決めます。vmalert・Prometheusのルールの例:
 
@@ -123,9 +130,13 @@ groups:
         expr: increase(power_freq_ch32v_watchdog_boots_total[15m]) > 0
       - alert: FreqCh32vRestarted
         expr: increase(power_freq_ch32v_boots_total[15m]) > 0
+      - alert: FreqNoZeroCross
+        expr: increase(power_freq_error_events_total{type="no_zerocross_signal"}[5m]) > 0
 ```
 
-receiverが止まっている間の`ch32v_boot`は、再起動後にブローカーの溜まり分として届いて数えられます。receiver自体が止まったことは、スクレイプ側の`up`で見てください。
+statusとerrorの項目はファームが送ったものをそのまま出すので、ESP8266とESP32で違います(意味は`firm/ESP8266/CLAUDE.md`の「MQTT contract」と`firm/ESP32/README.md`)。statusは一番新しいものだけを出し、retainで後から届く古いstatusでは戻りません。新しいstatusに無くなった項目は消えます。statusの値の多くは送信側の起動からの累計なので、増え方は`increase()`などで見てください。`power_freq_status_epoch_seconds`が古いままなら、表示されている値も古いものです。
+
+receiverが止まっている間の`ch32v_boot`などのerrorは、再起動後にブローカーの溜まり分として届いて数えられます。receiver自体が止まったことは、スクレイプ側の`up`で見てください。
 
 
 ### MQTTブローカーの操作

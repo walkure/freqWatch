@@ -37,26 +37,30 @@ func Test_deviceFromTopic(t *testing.T) {
 	}
 }
 
-func Test_isAuxiliaryTopic(t *testing.T) {
+func Test_auxiliaryTopicDevice(t *testing.T) {
 	tests := []struct {
-		name   string
-		prefix string
-		topic  string
-		want   bool
+		name       string
+		prefix     string
+		topic      string
+		wantDevice string
+		wantSuffix string
+		want       bool
 	}{
-		{"status", "power/freq/", "power/freq/placea/status", true},
-		{"error", "power/freq/", "power/freq/placea/error", true},
-		{"frequency topic", "power/freq/", "power/freq/placea", false},
-		{"unknown subtopic", "power/freq/", "power/freq/placea/other", false},
-		{"no device", "power/freq/", "power/freq//status", false},
-		{"device named status", "power/freq/", "power/freq/status", false},
-		{"too deep", "power/freq/", "power/freq/a/b/status", false},
-		{"different prefix", "power/freq/", "other/placea/status", false},
+		{"status", "power/freq/", "power/freq/placea/status", "placea", "/status", true},
+		{"error", "power/freq/", "power/freq/placea/error", "placea", "/error", true},
+		{"frequency topic", "power/freq/", "power/freq/placea", "", "", false},
+		{"unknown subtopic", "power/freq/", "power/freq/placea/other", "", "", false},
+		{"no device", "power/freq/", "power/freq//status", "", "", false},
+		{"device named status", "power/freq/", "power/freq/status", "", "", false},
+		{"too deep", "power/freq/", "power/freq/a/b/status", "", "", false},
+		{"different prefix", "power/freq/", "other/placea/status", "", "", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := isAuxiliaryTopic(tt.prefix, tt.topic); got != tt.want {
-				t.Errorf("isAuxiliaryTopic(%q) = %v, want %v", tt.topic, got, tt.want)
+			device, suffix, ok := auxiliaryTopicDevice(tt.prefix, tt.topic)
+			if ok != tt.want || device != tt.wantDevice || suffix != tt.wantSuffix {
+				t.Errorf("auxiliaryTopicDevice(%q) = %q, %q, %v; want %q, %q, %v",
+					tt.topic, device, suffix, ok, tt.wantDevice, tt.wantSuffix, tt.want)
 			}
 		})
 	}
@@ -156,50 +160,64 @@ func Test_onMessage_placeTable(t *testing.T) {
 	}
 }
 
-func Test_onMessage_ch32vBoot(t *testing.T) {
-	type boot struct {
+func Test_onMessage_auxiliary(t *testing.T) {
+	type got struct {
+		topic string // "status" or "error"
 		place string
-		epoch int64
-		rst   string
+		msg   AuxMessage
 	}
-	var boots []boot
+	var gots []got
 	var readings int
 	s := NewSubscriber(Config{
 		TopicPrefix: "power/freq/",
 		Places:      Places{"esp-a": {ID: "kyoto", Nominal: 60}},
 	}, func(string, *databin.FreqDatum) { readings++ })
-	s.OnCh32vBoot(func(place string, epoch int64, rst string) {
-		boots = append(boots, boot{place, epoch, rst})
-	})
+	s.OnStatus(func(place string, msg *AuxMessage) { gots = append(gots, got{"status", place, *msg}) })
+	s.OnError(func(place string, msg *AuxMessage) { gots = append(gots, got{"error", place, *msg}) })
 
 	now := time.Now().Unix()
 	for _, m := range []struct{ topic, payload string }{
 		{"power/freq/esp-a/error", fmt.Sprintf(`{"t":%d,"type":"ch32v_boot","detail":12000000,"icf":15,"target":0,"rst":"iwdg"}`, now)},
-		{"power/freq/esp-a/error", fmt.Sprintf(`{"t":%d,"type":"ch32v_boot","detail":12000000,"icf":15,"target":0}`, now+1)}, // no rst
-		{"power/freq/esp-a/error", fmt.Sprintf(`{"t":%d,"type":"no_zerocross_signal","detail":0}`, now)},                     // other type: ignored
-		{"power/freq/esp-a/error", `{"t":3600,"type":"ch32v_boot","rst":"por"}`},                                             // clock not set: dropped
+		{"power/freq/esp-a/error", fmt.Sprintf(`{"t":%d,"type":"no_zerocross_signal","detail":0,"sc":3,"th":2}`, now+1)},
+		{"power/freq/esp-a/status", fmt.Sprintf(`{"t":%d,"up":120,"rst":"por","tdif":-35,"big":18446744073709551615,"ok":true,"o":{"a":1},"n":null}`, now)},
+		{"power/freq/esp-a/error", `{"t":3600,"type":"ch32v_boot","rst":"por"}`},                   // clock not set: dropped
+		{"power/freq/esp-a/status", fmt.Sprintf(`{"t":%d,"up":1}`, now+3600)},                      // far future: dropped
+		{"power/freq/esp-a/status", `{"t":"x","up":1}`},                                            // t not a number: dropped
+		{"power/freq/esp-a/status", `{"t":1798000000.5,"up":1}`},                                   // t not an integer: dropped
+		{"power/freq/esp-a/status", `{"up":1}`},                                                    // no t: dropped
 		{"power/freq/esp-a/error", `not json`},                                                     // dropped
 		{"power/freq/other/error", fmt.Sprintf(`{"t":%d,"type":"ch32v_boot","rst":"por"}`, now)},   // not in table
+		{"power/freq/other/status", fmt.Sprintf(`{"t":%d,"up":1}`, now)},                           // not in table
 		{"power/freq/esp-a/x/error", fmt.Sprintf(`{"t":%d,"type":"ch32v_boot","rst":"por"}`, now)}, // nested: not an error topic
-		{"power/freq/esp-a/status", `{"t":1,"up":1}`},                                              // status: ignored
 	} {
 		s.onMessage(nil, fakeMessage{topic: m.topic, payload: []byte(m.payload)})
 	}
 
-	want := []boot{{"kyoto", now, "iwdg"}, {"kyoto", now + 1, ""}}
-	if !reflect.DeepEqual(boots, want) {
-		t.Errorf("boots %+v, want %+v", boots, want)
+	want := []got{
+		{"error", "kyoto", AuxMessage{Epoch: now, Type: "ch32v_boot",
+			Numbers: map[string]string{"detail": "12000000", "icf": "15", "target": "0"},
+			Strings: map[string]string{"rst": "iwdg"}}},
+		{"error", "kyoto", AuxMessage{Epoch: now + 1, Type: "no_zerocross_signal",
+			Numbers: map[string]string{"detail": "0", "sc": "3", "th": "2"},
+			Strings: map[string]string{}}},
+		{"status", "kyoto", AuxMessage{Epoch: now,
+			Numbers: map[string]string{"up": "120", "tdif": "-35", "big": "18446744073709551615"},
+			Strings: map[string]string{"rst": "por"}}},
+	}
+	if !reflect.DeepEqual(gots, want) {
+		t.Errorf("got\n%+v\nwant\n%+v", gots, want)
 	}
 	if readings != 0 {
 		t.Errorf("%d error/status messages were passed on as readings", readings)
 	}
 }
 
-func Test_onMessage_ch32vBootWithoutCallback(t *testing.T) {
+func Test_onMessage_auxiliaryWithoutCallback(t *testing.T) {
 	s := NewSubscriber(Config{
 		TopicPrefix: "power/freq/",
 		Places:      Places{"esp-a": {ID: "kyoto", Nominal: 60}},
 	}, nil)
-	// Must not panic with no boot callback registered.
+	// Must not panic with no callbacks registered.
 	s.onMessage(nil, fakeMessage{topic: "power/freq/esp-a/error", payload: []byte(`{"t":1723200000,"type":"ch32v_boot"}`)})
+	s.onMessage(nil, fakeMessage{topic: "power/freq/esp-a/status", payload: []byte(`{"t":1723200000,"up":1}`)})
 }

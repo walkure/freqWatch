@@ -2,12 +2,47 @@ package httpsv
 
 import (
 	"bytes"
+	"fmt"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/walkure/freqWatch/databin"
+	"github.com/walkure/freqWatch/mqttrecv"
 )
+
+func boot(h *deviceHealth, place string, epoch int64, rst string) {
+	h.errorMessage(place, &mqttrecv.AuxMessage{Epoch: epoch, Type: "ch32v_boot",
+		Numbers: map[string]string{}, Strings: map[string]string{"rst": rst}})
+}
+
+func aux(epoch int64, typ string, numbers, strs map[string]string) *mqttrecv.AuxMessage {
+	if numbers == nil {
+		numbers = map[string]string{}
+	}
+	if strs == nil {
+		strs = map[string]string{}
+	}
+	return &mqttrecv.AuxMessage{Epoch: epoch, Type: typ, Numbers: numbers, Strings: strs}
+}
+
+func assertContains(t *testing.T, out string, wants ...string) {
+	t.Helper()
+	for _, want := range wants {
+		if !strings.Contains(out, want+"\n") {
+			t.Errorf("missing %q in\n%s", want, out)
+		}
+	}
+}
+
+func assertNotContains(t *testing.T, out string, unwanted ...string) {
+	t.Helper()
+	for _, u := range unwanted {
+		if strings.Contains(out, u) {
+			t.Errorf("unexpected %q in\n%s", u, out)
+		}
+	}
+}
 
 func healthOutput(h *deviceHealth) string {
 	var buf bytes.Buffer
@@ -47,12 +82,12 @@ func Test_deviceHealth_lastEpochOnlyMovesForward(t *testing.T) {
 
 func Test_deviceHealth_boots(t *testing.T) {
 	h := newDeviceHealth([]string{"kyoto"})
-	h.boot("kyoto", 1798000000, "por")
-	h.boot("kyoto", 1798000000, "por") // QoS1 redelivery: counted once
-	h.boot("kyoto", 1798000100, "iwdg")
-	h.boot("kyoto", 1798000200, "pin+iwdg")
-	h.boot("kyoto", 1798000300, "")
-	h.boot("tokyo", 1798000400, "iwdg") // place not configured: added
+	boot(h, "kyoto", 1798000000, "por")
+	boot(h, "kyoto", 1798000000, "por") // QoS1 redelivery: counted once
+	boot(h, "kyoto", 1798000100, "iwdg")
+	boot(h, "kyoto", 1798000200, "pin+iwdg")
+	boot(h, "kyoto", 1798000300, "")
+	boot(h, "tokyo", 1798000400, "iwdg") // place not configured: added
 	out := healthOutput(h)
 	for _, want := range []string{
 		`power_freq_ch32v_boots_total{place="kyoto"} 4` + "\n",
@@ -69,14 +104,14 @@ func Test_deviceHealth_boots(t *testing.T) {
 
 func Test_deviceHealth_dedupForgetsOldest(t *testing.T) {
 	h := newDeviceHealth([]string{"kyoto"})
-	for i := int64(0); i <= bootDedupDepth; i++ {
-		h.boot("kyoto", 1798000000+i, "por")
+	for i := int64(0); i <= errorDedupDepth; i++ {
+		boot(h, "kyoto", 1798000000+i, "por")
 	}
 	// The first epoch fell out of the window, so a redelivery of it counts
 	// again; the newest ones are still remembered.
-	h.boot("kyoto", 1798000000+bootDedupDepth, "por")
-	h.boot("kyoto", 1798000000, "por")
-	if out := healthOutput(h); !strings.Contains(out, `power_freq_ch32v_boots_total{place="kyoto"} 10`+"\n") {
+	boot(h, "kyoto", 1798000000+errorDedupDepth, "por")
+	boot(h, "kyoto", 1798000000, "por")
+	if out := healthOutput(h); !strings.Contains(out, fmt.Sprintf(`power_freq_ch32v_boots_total{place="kyoto"} %d`+"\n", errorDedupDepth+2)) {
 		t.Errorf("unexpected count:\n%s", out)
 	}
 }
@@ -97,7 +132,7 @@ func Test_openmetrics_includesHealthInBothModes(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			h := NewOpenMetricsHandler(databin.NewDataBin(10))
 			h.health = newDeviceHealth([]string{"kyoto"})
-			h.health.boot("kyoto", 1798000000, "iwdg")
+			boot(h.health, "kyoto", 1798000000, "iwdg")
 
 			res := httptest.NewRecorder()
 			h.ServeHTTP(res, httptest.NewRequest("GET", "/metrics?mode="+mode, nil))
@@ -109,5 +144,128 @@ func Test_openmetrics_includesHealthInBothModes(t *testing.T) {
 				t.Errorf("health metrics missing:\n%s", out)
 			}
 		})
+	}
+}
+
+func Test_deviceHealth_initialStatusAndErrors(t *testing.T) {
+	out := healthOutput(newDeviceHealth([]string{"kyoto"}))
+	assertContains(t, out,
+		`power_freq_status_epoch_seconds{place="kyoto"} 0`,
+		`power_freq_error_events_total{place="kyoto",type="ch32v_boot"} 0`,
+		`power_freq_error_events_total{place="kyoto",type="no_zerocross_signal"} 0`,
+		`power_freq_error_events_total{place="kyoto",type="tcxo_lock_failed"} 0`,
+		`power_freq_error_last_epoch_seconds{place="kyoto",type="tcxo_lock_failed"} 0`,
+	)
+	// No status received: no field series.
+	assertNotContains(t, out, `power_freq_status{`, `power_freq_status_info{`, `power_freq_error{`, `power_freq_error_info{`)
+}
+
+func Test_deviceHealth_status(t *testing.T) {
+	h := newDeviceHealth([]string{"kyoto"})
+	h.statusMessage("kyoto", aux(1798000060, "", map[string]string{"up": "60", "pvd": "1", "old": "7"}, map[string]string{"rst": "por"}))
+	h.statusMessage("kyoto", aux(1798000120, "", map[string]string{"up": "120", "pvd": "2", "tdif": "-35"}, map[string]string{"rst": "por+pin"}))
+	// The retained copy of the older status, delivered again on resubscribe.
+	h.statusMessage("kyoto", aux(1798000060, "", map[string]string{"up": "60", "pvd": "1", "old": "7"}, map[string]string{"rst": "por"}))
+	out := healthOutput(h)
+	assertContains(t, out,
+		`power_freq_status_epoch_seconds{place="kyoto"} 1798000120`,
+		`power_freq_status{place="kyoto",key="pvd"} 2`,
+		`power_freq_status{place="kyoto",key="tdif"} -35`,
+		`power_freq_status{place="kyoto",key="up"} 120`,
+		`power_freq_status_info{place="kyoto",key="rst",value="por+pin"} 1`,
+	)
+	// The newest message replaces the whole set: a field no longer sent goes.
+	assertNotContains(t, out, `key="old"`, `value="por"}`)
+}
+
+func Test_deviceHealth_errors(t *testing.T) {
+	h := newDeviceHealth([]string{"kyoto"})
+	ns := func(e int64, sc string) *mqttrecv.AuxMessage {
+		return aux(e, "no_zerocross_signal", map[string]string{"detail": "0", "sc": sc}, nil)
+	}
+	h.errorMessage("kyoto", ns(1798000002, "5"))
+	h.errorMessage("kyoto", ns(1798000003, "6"))
+	h.errorMessage("kyoto", ns(1798000003, "6")) // QoS1 redelivery: once
+	h.errorMessage("kyoto", ns(1798000001, "4")) // older, arriving late: counted, not shown
+	boot(h, "kyoto", 1798000010, "iwdg")
+	h.errorMessage("kyoto", aux(1798000011, "new_kind", nil, nil)) // a type added to the firmware later
+	out := healthOutput(h)
+	assertContains(t, out,
+		`power_freq_error_events_total{place="kyoto",type="no_zerocross_signal"} 3`,
+		`power_freq_error_last_epoch_seconds{place="kyoto",type="no_zerocross_signal"} 1798000003`,
+		`power_freq_error{place="kyoto",type="no_zerocross_signal",key="sc"} 6`,
+		`power_freq_error{place="kyoto",type="no_zerocross_signal",key="detail"} 0`,
+		`power_freq_error_events_total{place="kyoto",type="ch32v_boot"} 1`,
+		`power_freq_error_info{place="kyoto",type="ch32v_boot",key="rst",value="iwdg"} 1`,
+		`power_freq_ch32v_boots_total{place="kyoto"} 1`,
+		`power_freq_ch32v_watchdog_boots_total{place="kyoto"} 1`,
+		`power_freq_error_events_total{place="kyoto",type="new_kind"} 1`,
+		`power_freq_error_events_total{place="kyoto",type="tcxo_lock_failed"} 0`,
+	)
+}
+
+func Test_deviceHealth_limits(t *testing.T) {
+	h := newDeviceHealth([]string{"kyoto"})
+	for i := 0; i < maxErrorTypesPerPlace+5; i++ {
+		h.errorMessage("kyoto", aux(1798000000, fmt.Sprintf("t%02d", i), nil, nil))
+	}
+	numbers := map[string]string{}
+	for i := 0; i < maxAuxFields+5; i++ {
+		numbers[fmt.Sprintf("k%03d", i)] = "1"
+	}
+	h.statusMessage("kyoto", aux(1798000000, "", numbers, map[string]string{
+		"long": strings.Repeat("x", maxAuxStringLen+1),
+		"ok":   strings.Repeat("x", maxAuxStringLen),
+	}))
+	out := healthOutput(h)
+	if n := strings.Count(out, "power_freq_error_events_total{"); n != maxErrorTypesPerPlace {
+		t.Errorf("%d error types, want at most %d", n, maxErrorTypesPerPlace)
+	}
+	if n := strings.Count(out, "power_freq_status{"); n != maxAuxFields {
+		t.Errorf("%d status fields, want at most %d", n, maxAuxFields)
+	}
+	assertNotContains(t, out, `key="long"`)
+}
+
+func Test_deviceHealth_escapesLabels(t *testing.T) {
+	h := newDeviceHealth([]string{"kyoto"})
+	h.statusMessage("kyoto", aux(1798000000, "", map[string]string{`a"b`: "1"}, map[string]string{"s": "x\\y\"z\nw"}))
+	h.errorMessage("kyoto", aux(1798000000, `q"t`, nil, nil))
+	out := healthOutput(h)
+	assertContains(t, out,
+		`power_freq_status{place="kyoto",key="a\"b"} 1`,
+		`power_freq_status_info{place="kyoto",key="s",value="x\\y\"z\nw"} 1`,
+		`power_freq_error_events_total{place="kyoto",type="q\"t"} 1`,
+	)
+}
+
+// Each metric family must be one contiguous block after its # TYPE line, and
+// each name declared once; Prometheus rejects the whole scrape otherwise.
+func Test_deviceHealth_familiesAreContiguous(t *testing.T) {
+	h := newDeviceHealth([]string{"kyoto", "tokyo"})
+	for _, p := range []string{"tokyo", "kyoto"} {
+		h.reading(p, 1798000000)
+		h.statusMessage(p, aux(1798000000, "", map[string]string{"up": "1", "pvd": "0"}, map[string]string{"rst": "por"}))
+		h.errorMessage(p, aux(1798000000, "no_zerocross_signal", map[string]string{"sc": "1"}, nil))
+		boot(h, p, 1798000000, "por")
+	}
+	declared := map[string]bool{}
+	current := ""
+	for _, line := range strings.Split(strings.TrimSuffix(healthOutput(h), "\n"), "\n") {
+		if strings.HasPrefix(line, "# TYPE ") {
+			current = strings.Fields(line)[2]
+			if declared[current] {
+				t.Errorf("%s declared twice", current)
+			}
+			declared[current] = true
+			continue
+		}
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		name := line[:strings.IndexAny(line, "{ ")]
+		if name != current {
+			t.Errorf("sample %q outside its family block (current %s)", line, current)
+		}
 	}
 }

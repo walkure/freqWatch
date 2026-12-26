@@ -69,7 +69,8 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 
 	sub := mqttrecv.NewSubscriber(cfg.MQTT, callback)
-	sub.OnCh32vBoot(health.boot)
+	sub.OnStatus(health.statusMessage)
+	sub.OnError(health.errorMessage)
 	if err := sub.Start(); err != nil {
 		return nil, fmt.Errorf("failed to start MQTT subscriber: %w", err)
 	}
