@@ -283,11 +283,14 @@ func (h *deviceHealth) write(w io.Writer) {
 		fmt.Fprintf(w, "power_freq_ch32v_watchdog_boots_total{%s} %d\n", p.labels(), h.iwdgBoots[p])
 	}
 
-	h.writeSourceStates(w, h.now())
-	fmt.Fprintln(w, "# HELP power_freq_source_active 1 for the device the place's newest recorded reading came from, 0 for its other devices.\n# TYPE power_freq_source_active gauge")
+	now := h.now()
+	h.writeSourceStates(w, now)
+	states := h.placeStates(now)
+	fmt.Fprintln(w, "# HELP power_freq_source_active 1 for the device the place's newest recorded reading came from, 0 for its other devices (all 0 while no device of the place is sending).\n# TYPE power_freq_source_active gauge")
 	for _, p := range h.sortedKeys {
 		v := 0
-		if h.active[p.place].device == p.device {
+		st, configured := states[p.place]
+		if h.active[p.place].device == p.device && (!configured || !st.noSource()) {
 			v = 1
 		}
 		fmt.Fprintf(w, "power_freq_source_active{%s} %d\n", p.labels(), v)

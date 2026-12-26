@@ -160,11 +160,32 @@ func Test_sourceStates_singleDevice(t *testing.T) {
 	h.reading("kyoto", "p", t0+100) // keep kyoto quiet in the log
 	h.checkSources(at(start, 11))
 	got := takeLog(buf)
-	if !strings.Contains(got, "ERROR place solo: device x has sent nothing for 11s; nothing is being recorded") {
+	if !strings.Contains(got, "ERROR place solo: device x has sent nothing since the receiver started 11s ago; nothing is being recorded") {
 		t.Errorf("log:\n%s", got)
 	}
 	assertContains(t, stateMetrics(h, at(start, 11)),
 		`power_freq_primary_down{place="solo"} 1`,
 		`power_freq_no_source{place="solo"} 1`,
+	)
+}
+
+// A device that had sent something before the receiver started (a retained
+// copy) and nothing since: the log says since when, and the place shows no
+// active device while nothing is sending.
+func Test_sourceStates_staleBeforeStart(t *testing.T) {
+	buf := captureLog(t)
+	start := time.Unix(t0, 0)
+	h := newStateHealth(start)
+	h.reading("solo", "x", t0-86400) // retained, a day old
+	h.recorded("solo", "x", t0-86400)
+	h.reading("kyoto", "p", t0+100)
+	h.recorded("kyoto", "p", t0+100)
+	h.checkSources(at(start, 11))
+	if got := takeLog(buf); !strings.Contains(got, "device x has sent nothing since the receiver started 11s ago") {
+		t.Errorf("log:\n%s", got)
+	}
+	assertContains(t, stateMetrics(h, at(start, 11)),
+		`power_freq_source_active{place="solo",device="x"} 0`,
+		`power_freq_source_active{place="kyoto",device="p"} 1`,
 	)
 }

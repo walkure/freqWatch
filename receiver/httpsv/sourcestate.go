@@ -22,8 +22,18 @@ type placeState struct {
 	primaryDown bool
 	// using is the highest-priority device that is not silent ("" if none).
 	using string
-	// silentFor is how long the primary has been silent.
-	silentFor time.Duration
+	// silentFor is how long the primary has been silent, counted from
+	// the receiver's start if it has sent nothing newer (sinceStart).
+	silentFor  time.Duration
+	sinceStart bool
+}
+
+// silence describes silentFor for the log.
+func (s placeState) silence() string {
+	if s.sinceStart {
+		return fmt.Sprintf("since the receiver started %s ago", s.silentFor)
+	}
+	return fmt.Sprintf("for %s", s.silentFor)
 }
 
 func (s placeState) noSource() bool { return s.using == "" }
@@ -44,13 +54,15 @@ func (h *deviceHealth) placeStates(now time.Time) map[string]placeState {
 		var st placeState
 		for i, d := range devices {
 			last := time.Unix(h.lastEpoch[source{place, d}], 0)
-			if last.Before(h.start) {
+			beforeStart := last.Before(h.start)
+			if beforeStart {
 				last = h.start
 			}
 			silent := now.Sub(last) > silentAfter
 			if i == 0 {
 				st.primaryDown = silent
 				st.silentFor = now.Sub(last).Truncate(time.Second)
+				st.sinceStart = beforeStart
 			}
 			if !silent && st.using == "" {
 				st.using = d
@@ -89,12 +101,12 @@ func (h *deviceHealth) checkSources(now time.Time) {
 		case !st.primaryDown:
 			log.Printf("place %s: primary device %s is sending again\n", place, primary)
 		case len(devices) == 1 && st.noSource():
-			log.Printf("ERROR place %s: device %s has sent nothing for %s; nothing is being recorded\n", place, primary, st.silentFor)
+			log.Printf("ERROR place %s: device %s has sent nothing %s; nothing is being recorded\n", place, primary, st.silence())
 		case st.noSource():
-			log.Printf("ERROR place %s: primary device %s has sent nothing for %s, and no fallback (%s) is sending either; nothing is being recorded\n",
-				place, primary, st.silentFor, strings.Join(devices[1:], ", "))
+			log.Printf("ERROR place %s: primary device %s has sent nothing %s, and no fallback (%s) is sending either; nothing is being recorded\n",
+				place, primary, st.silence(), strings.Join(devices[1:], ", "))
 		case !prev.primaryDown:
-			log.Printf("ERROR place %s: primary device %s has sent nothing for %s; using fallback %s\n", place, primary, st.silentFor, st.using)
+			log.Printf("ERROR place %s: primary device %s has sent nothing %s; using fallback %s\n", place, primary, st.silence(), st.using)
 		default:
 			log.Printf("ERROR place %s: primary device %s still silent; now using fallback %s\n", place, primary, st.using)
 		}
