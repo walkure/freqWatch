@@ -21,7 +21,7 @@ receiverディレクトリに移動して ``` go build ```
 - MQTT_TOPIC_PREFIX: 購読するトピックのプレフィックス (default=`power/freq/`。`<prefix>#`を購読し、`<prefix>`以降を機器IDとして扱う)
 - PLACES_FILE: 機器ID→placeの対応表(TOML)のパス (必須)。書式は`receiver/places.example.toml`を参照
 
-place名(`/dump?place=`・`/metrics`のplaceラベル・`/ws`の`p`)はファームが送るトピック末尾をそのまま使わず、`PLACES_FILE`の表で機器IDから引きます。表に無い機器のデータは捨てます。周波数は表に書いた公称値(50/60Hz)の±5Hzを外れると捨てます。時刻`t`が2020-01-01より前、またはreceiverの時計より5分以上先の値も捨てます(ミリ秒で送られた値や時計の狂った機器の値。過去方向は、receiver停止中にブローカーに溜まった分を受け取るため、それ以外の制限を設けていません)。place名は`receiver/html/index.html`の`place_id`と揃えてください。
+place名(`/dump?place=`・`/metrics`のplaceラベル・`/ws`の`p`)はファームが送るトピック末尾をそのまま使わず、`PLACES_FILE`の表で機器IDから引きます。表に無い機器のデータは捨てます。周波数は表に書いた公称値(50/60Hz)の±5Hzを外れると捨てます。時刻`t`が2020-01-01より前、またはreceiverの時計より5分以上先の値も捨てます(ミリ秒で送られた値や時計の狂った機器の値。過去方向は、receiver停止中にブローカーに溜まった分を受け取るため、それ以外の制限を設けていません)。place名は`receiver/html/freqWatch.js`の`place_id`と揃えてください。
 
 購読を始めるたび(起動・再接続)に、ブローカーはtopicごとのretainされた最後の1件を送ってきます。止まったままの機器の何日も前の値が、そのたびに記録されないよう、retainで届いた値は`t`が古ければ捨ててログに1行出します(周波数とerrorは10秒、statusは3分より古いもの)。receiverが止まっていた間の値は、永続セッションの溜まり分(retainではない)として届くので、これで欠けることはありません。
 
@@ -48,6 +48,14 @@ server{
         listen [::]:443;
         location /freqWatch/ {
                 root /var/www/;
+        }
+
+        # ほかのサイトのページがJSを直接読み込めるように(chartData.jsはモジュールなのでCORSが要る)。
+        # no-cacheは更新時にHTMLとJSの食い違いを防ぐため
+        location ~ ^/freqWatch/[^/]+\.js$ {
+                root /var/www/;
+                add_header Access-Control-Allow-Origin *;
+                add_header Cache-Control no-cache;
         }
 
         location /freqWatch/d/ {

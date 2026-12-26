@@ -1,18 +1,17 @@
 // Run with: node --test html/chartData.test.mjs html/index.test.mjs
-// Runs the page's main inline <script> from index.html in a vm context with
-// stub DOM / Chart / WebSocket / fetch / setTimeout, to cover the wiring
-// between the WebSocket, /dump loading and the chartData.js helpers, which
-// chartData.test.mjs (pure functions only) can't see.
+// Runs the page logic (freqWatch.js) in a vm context with stub DOM / Chart /
+// WebSocket / fetch / setTimeout, to cover the wiring between the WebSocket,
+// /dump loading and the chartData.js helpers, which chartData.test.mjs (pure
+// functions only) can't see. The tests call its functions step by step
+// instead of initialize().
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import * as chartData from './chartData.js';
 
+const pageScript = fs.readFileSync(new URL('./freqWatch.js', import.meta.url), 'utf8');
 const html = fs.readFileSync(new URL('./index.html', import.meta.url), 'utf8');
-// The first attribute-less <script> holds the page logic; the last one only
-// calls initialize(), which the tests do themselves step by step.
-const pageScript = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 
 function loadPage() {
     const elements = {};
@@ -152,4 +151,15 @@ test('page: clearing one place keeps the other place error', async () => {
     await page.answerFetches(p => p === 'kyoto' ? dumpOf([100]) : 'network-error');
     assert.doesNotMatch(page.errorText(), /kyoto/);
     assert.match(page.errorText(), /tokyo/);
+});
+
+test('index.html: loads chartData.js, then freqWatch.js, and starts after DOMContentLoaded', () => {
+    const scripts = Array.from(html.matchAll(/<script([^>]*)>([\s\S]*?)<\/script>/g), m => ({ attrs: m[1], body: m[2] }));
+    const chartData = scripts.findIndex(s => /type="module"/.test(s.attrs) && /src="chartData\.js"/.test(s.attrs));
+    const page = scripts.findIndex(s => /src="freqWatch\.js"/.test(s.attrs));
+    const start = scripts.findIndex(s => s.attrs === '' && /initialize\(/.test(s.body));
+    assert.ok(chartData >= 0 && chartData < page && page < start, `script order: ${chartData}, ${page}, ${start}`);
+    // chartData.js is a module and runs after every classic script, so
+    // starting straight away would call its helpers before they exist.
+    assert.match(scripts[start].body, /addEventListener\('DOMContentLoaded'/);
 });
