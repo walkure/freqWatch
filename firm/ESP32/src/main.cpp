@@ -124,7 +124,7 @@ void onSecond(int64_t t, uint32_t freqX10000, void *)
     printf("%" PRId64 " %s q=%u%s\n", t, text, (unsigned)mqttUplinkQueueLength(), mqttUplinkConnected() ? "" : " (MQTT down)");
 }
 
-// statusトピックの中身。項目の意味はREADME.mdの「MQTT」
+// statusトピックの中身。項目の意味はREADME.mdの「status・error」。ESP8266と同じ名前で意味が違う項目は作らない
 void sendStatus(time_t now)
 {
     const EdgeWindowStats &w = windower->stats();
@@ -134,11 +134,11 @@ void sendStatus(time_t now)
     const long long ntpAge = s.syncs ? (long long)((mono - s.lastSyncMonoUs) / 1000000) : -1;
     char json[768];
     int len = snprintf(json, sizeof(json),
-                       "{\"t\":%lld,\"up\":%lld,\"rst\":\"%s\",\"rssi\":%d,\"heap\":%lu,\"heapmin\":%lu,"
-                       "\"edges\":%lu,\"rej\":%lu,\"segs\":%lu,\"eovf\":%lu,\"nosig\":%lu,"
+                       "{\"t\":%lld,\"up\":%lld,\"esprst\":\"%s\",\"rssi\":%d,\"heap\":%lu,\"heapmin\":%lu,"
+                       "\"edges\":%lu,\"rej\":%lu,\"segs\":%lu,\"eovf\":%lu,\"nosigs\":%lu,"
                        "\"wout\":%lu,\"wnob\":%lu,\"wseg\":%lu,\"wtail\":%lu,\"whead\":%lu,\"wedge\":%lu,"
                        "\"wfitd\":%lu,\"wfitx\":%lu,\"witpx\":%lu,\"woffr\":%lu,\"wtrim\":%lu,\"wrst\":%lu,"
-                       "\"ntpn\":%lu,\"ntpa\":%lld,\"ntpd\":%lld,\"ntpp\":%lld,\"mq\":%u,\"wcon\":%lu",
+                       "\"ntpsyn\":%lu,\"ntpa\":%lld,\"ntpofs\":%lld,\"ntppend\":%lld,\"mq\":%u,\"wcon\":%lu",
                        (long long)now, (long long)(mono / 1000000), resetReasonName(esp_reset_reason()), wifiRssi(),
                        (unsigned long)esp_get_free_heap_size(), (unsigned long)esp_get_minimum_free_heap_size(),
                        (unsigned long)c.accepted, (unsigned long)c.rejected, (unsigned long)c.segments,

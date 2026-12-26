@@ -51,16 +51,21 @@ topic・payloadはESP8266ファームと同じ契約です(`../ESP8266/CLAUDE.md
 
 ### status・error
 
-ESP8266ファームと同じサブトピックに送ります。
+ESP8266ファームと同じサブトピックに送ります。ただし中身の形はESP32独自です。ESP8266の[README](../ESP8266/README.md)の表をそのまま当てはめないでください。
+
+- ESP32にはCH32V003もUARTも無いので、`ch32v_boot`・`tcxo_lock_failed`や、`frames`・`lerr`・`boot`・`pvd`・`lw*`・`tsrc`などは送りません。
+- 同じ名前の項目は、ESP8266と同じ意味にしています。ESP8266と意味が違うものには、ESP8266に無い名前を付けました(`esprst`・`nosigs`・`ntpsyn`・`ntpofs`・`ntppend`)。
+  - `rej`は、どちらも入力の雑音として捨てたものの数です。ESP8266ではCH32V003が捨てたパルス、ESP32では13ms未満の間隔で来たエッジです。
+- `no_zerocross_signal`の`detail`は常に0で、ESP8266の`sc`・`th`などの判定値は付きません。
 
 - error: `<topic>/error`、QoS1・retain=false。最後のエッジから1.5秒以上空いている間、毎秒`{"t", "type": "no_zerocross_signal", "detail": 0}`を送ります。
 - status: `<topic>/status`、QoS1・retain=true。毎分23秒(とNTPで時刻が合った最初の秒)に送ります。
-  - `t`、`up`(起動からの秒)、`rst`(リセットの理由: `poweron`・`sw`・`panic`・`task_wdt`・`brownout`など)、`rssi`(dBm)、`heap`・`heapmin`(空きヒープの今の値と最小値、バイト)
-  - 入力: `edges`(採ったエッジ)、`rej`(13ms未満で捨てたエッジ)、`segs`(区間を始めた回数)、`eovf`(リングバッファが一杯で捨てたエッジ)、`nosig`(信号が無かった秒)
+  - `t`、`up`(起動からの秒)、`esprst`(ESP32自身のリセットの理由: `poweron`・`sw`・`panic`・`task_wdt`・`brownout`など)、`rssi`(dBm)、`heap`・`heapmin`(空きヒープの今の値と最小値、バイト)
+  - 入力: `edges`(採ったエッジ)、`rej`(13ms未満で捨てたエッジ)、`segs`(区間を始めた回数)、`eovf`(リングバッファが一杯で捨てたエッジ)、`nosigs`(信号が無かった秒)
   - 区切り: `wout`(出した秒)、`wnob`(区切りにできるエッジが無かった秒)、`wseg`(前の区切りと区間が違った秒)、`wtail`・`whead`(区切りのエッジが区間の最後・最初だった秒)、`wedge`(区切り間の長さが周期の数と合わなかった秒)、`wfitd`(当てはめで外したエッジ)、`wfitx`(外しきれず当てはめをあきらめた区切り)、`witpx`(補間した窓の長さが1秒から外れた秒)、`woffr`(時刻の対応づけをやり直した回数)、`wtrim`(溜めきれずに捨てたエッジ)、`wrst`(時計が飛んで区切り直した回数)
-  - SNTP: `ntpn`(合わせた回数)、`ntpa`(最後に合わせてからの秒、まだなら−1)、`ntpd`(最後に合わせたときの、サーバの時刻−自分の時計、µs。初回は約0)、`ntpp`(`adjtime()`でまだ合わせ終わっていない量、µs)
+  - SNTP: `ntpsyn`(合わせた回数)、`ntpa`(最後に合わせてからの秒、まだなら−1)、`ntpofs`(最後に合わせたときの、サーバの時刻−自分の時計、µs。初回は約0)、`ntppend`(`adjtime()`でまだ合わせ終わっていない量、µs)
   - `mq`(送信待ちの件数)、`wcon`(Wi-FiでIPを取った回数)、`stit`・`smqtt`・`supl`・`smain`(lwIP・esp-mqtt・uplink・測定の各タスクのスタックの残りの最小値、バイト)
-  - どれも起動からの累計です(再接続では戻りません)。
+  - 回数の項目は起動からの累計です(再接続では0に戻りません)。増え方を見てください。
 
 `/metrics`(Prometheus形式)は今までどおり端末から直接返します。
 
