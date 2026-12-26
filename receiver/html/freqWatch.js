@@ -321,7 +321,13 @@ function updateFreqGraphImage()
         const currentUrl = freqGraphImage.src;
         console.log("currentURL"+currentUrl);
         const baseUrl = currentUrl.split("?")[0];
-        freqGraphImage.src = baseUrl + '?time='+ new Date().getTime();
+        // Rounded down to the minute (as epoch seconds): everyone reloading
+        // within the same minute asks for the same URL, so the CDN serves it
+        // from its cache (the image is sent with s-maxage=60) instead of
+        // every reload reaching the server. The image is redrawn only every
+        // 10 minutes, so this delays a new one by under a minute.
+        const minute = Math.floor(Date.now() / 60000) * 60;
+        freqGraphImage.src = baseUrl + '?time=' + minute;
     }
 
     // reload interval: 5 mins

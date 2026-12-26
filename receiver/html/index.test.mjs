@@ -13,7 +13,7 @@ import * as chartData from './chartData.js';
 const pageScript = fs.readFileSync(new URL('./freqWatch.js', import.meta.url), 'utf8');
 const html = fs.readFileSync(new URL('./index.html', import.meta.url), 'utf8');
 
-function loadPage() {
+function loadPage({ now = () => Date.now() } = {}) {
     const elements = {};
     const sockets = [];
     const fetches = [];
@@ -31,6 +31,7 @@ function loadPage() {
         setTimeout: (fn, delay) => { timers.push({ fn, delay }); },
         fetch: uri => new Promise((resolve, reject) => fetches.push({ uri, resolve, reject })),
         ...chartData,
+        Date: { now },
         window: {},
     };
     ctx.window.freqChartData = {
@@ -41,7 +42,7 @@ function loadPage() {
         ] } },
     };
     vm.createContext(ctx);
-    vm.runInContext(pageScript + '\n;globalThis.__page = { beginChartDrawing, beginWebsocket };', ctx);
+    vm.runInContext(pageScript + '\n;globalThis.__page = { beginChartDrawing, beginWebsocket, updateFreqGraphImage };', ctx);
 
     const target = 'http://x/';
     const page = {
@@ -52,6 +53,7 @@ function loadPage() {
         loadDump: () => ctx.__page.beginChartDrawing(target),
         connect: () => ctx.__page.beginWebsocket(target),
         get ws() { return sockets.at(-1); },
+        updateFreqGraphImage: () => ctx.__page.updateFreqGraphImage(),
         send(place, t, f = 60) {
             page.ws.onmessage({ data: JSON.stringify({ p: place, t, f, c: 1 }) });
         },
@@ -151,6 +153,27 @@ test('page: clearing one place keeps the other place error', async () => {
     await page.answerFetches(p => p === 'kyoto' ? dumpOf([100]) : 'network-error');
     assert.doesNotMatch(page.errorText(), /kyoto/);
     assert.match(page.errorText(), /tokyo/);
+});
+
+test('page: the graph image URL changes once a minute, not on every reload', () => {
+    let now = Date.UTC(2026, 11, 27, 1, 2, 3, 456);
+    const page = loadPage({ now: () => now });
+    const img = page.elements['freqgraph-image'];
+    img.complete = true;
+    img.src = 'https://example/freqgraph.png';
+
+    page.updateFreqGraphImage();
+    const first = img.src;
+    assert.equal(first, 'https://example/freqgraph.png?time=' + Date.UTC(2026, 11, 27, 1, 2) / 1000);
+    assert.equal(page.timers.at(-1).delay, 5 * 60 * 1000);
+
+    now += 30 * 1000; // same minute: same URL, so the CDN can answer it
+    page.updateFreqGraphImage();
+    assert.equal(img.src, first);
+
+    now += 60 * 1000;
+    page.updateFreqGraphImage();
+    assert.equal(img.src, 'https://example/freqgraph.png?time=' + Date.UTC(2026, 11, 27, 1, 3) / 1000);
 });
 
 test('index.html: loads chartData.js, then freqWatch.js, and starts after DOMContentLoaded', () => {
