@@ -49,7 +49,7 @@ grapherで見つけた不具合と直したこと、まだ確かめていない�
 
 ### 1.8 本番のVictoriaMetricsで確かめたこと(12/19 23:49〜23:52)
 
-- 本番は本番のサーバーのVictoriaMetrics(`localhost:8428`)で、`freqgraph.timer`が`-sampleDuration=1m`で動かしている(既定の30秒ではない)。
+- 本番はサーバー上のVictoriaMetrics(`localhost:8428`)で、`freqgraph.timer`が`-sampleDuration=1m`で動かしている(既定の30秒ではない)。
 - 直近24時間・1分間隔で、旧クエリ`median_over_time(power_freq[10m])`と新クエリ`quantile by (place) (0.5, ...)`を投げ比べた。どちらも1系列1441点で、タイムスタンプも値も完全に一致した(差は0)。旧クエリの系列には`__name__`・`instance`・`job`も付いていたが、新クエリは`place`だけになる。
 - 新しいバイナリ(linux/amd64)を`/tmp`に置き、本番と同じ設定ファイル・`-sampleDuration=1m`で24時間・7日・30日を描いた。どれも正常に終わった。X軸は24時間で偶数時の2時間おき、7日で0時の1日おき、30日で1週間おき。30日では間隔が1分から3分56秒に広がり、Infoログが出た。
 - 本番の旧バイナリで30日を描かせると、VictoriaMetricsが`too many points ...: 43201; the maximum number of points is 30000`を返して失敗した(1.3の確認)。
