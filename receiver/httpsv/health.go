@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/walkure/freqWatch/mqttrecv"
 )
@@ -31,6 +32,14 @@ type deviceHealth struct {
 	errors     map[source]map[string]*errorState // -> type
 	active     map[string]activeSource           // place ->
 	sortedKeys []source
+
+	// order is each configured place's devices, primary first; start
+	// and now (replaceable in tests) are for placeStates; prevStates is
+	// the last state checkSources logged.
+	order      map[string][]string
+	start      time.Time
+	now        func() time.Time
+	prevStates map[string]placeState
 }
 
 // source is one device of one place.
@@ -80,12 +89,16 @@ var knownErrorTypes = []string{"ch32v_boot", "no_zerocross_signal", "tcxo_lock_f
 // newDeviceHealth takes each place's devices (mqttrecv.Places.Sources).
 func newDeviceHealth(sources map[string][]string) *deviceHealth {
 	h := &deviceHealth{
-		lastEpoch: make(map[source]int64),
-		boots:     make(map[source]uint64),
-		iwdgBoots: make(map[source]uint64),
-		status:    make(map[source]*mqttrecv.AuxMessage),
-		errors:    make(map[source]map[string]*errorState),
-		active:    make(map[string]activeSource),
+		lastEpoch:  make(map[source]int64),
+		boots:      make(map[source]uint64),
+		iwdgBoots:  make(map[source]uint64),
+		status:     make(map[source]*mqttrecv.AuxMessage),
+		errors:     make(map[source]map[string]*errorState),
+		active:     make(map[string]activeSource),
+		order:      sources,
+		start:      time.Now(),
+		now:        time.Now,
+		prevStates: make(map[string]placeState),
 	}
 	for place, devices := range sources {
 		for _, d := range devices {
@@ -270,6 +283,7 @@ func (h *deviceHealth) write(w io.Writer) {
 		fmt.Fprintf(w, "power_freq_ch32v_watchdog_boots_total{%s} %d\n", p.labels(), h.iwdgBoots[p])
 	}
 
+	h.writeSourceStates(w, h.now())
 	fmt.Fprintln(w, "# HELP power_freq_source_active 1 for the device the place's newest recorded reading came from, 0 for its other devices.\n# TYPE power_freq_source_active gauge")
 	for _, p := range h.sortedKeys {
 		v := 0

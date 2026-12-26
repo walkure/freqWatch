@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -41,6 +42,8 @@ type Server struct {
 	listener   net.Listener
 	sub        *mqttrecv.Subscriber
 	notifier   *notificatorHandler
+	stopCheck  chan struct{}
+	stopOnce   sync.Once
 }
 
 // NewServer builds the handlers, starts the MQTT subscriber, and binds
@@ -92,11 +95,28 @@ func NewServer(cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("failed to listen on %q: %w", cfg.Listener, err)
 	}
 
+	// Report a place's primary going silent (and whether a fallback is
+	// sending) as it happens: with nothing arriving, nothing else would.
+	stopCheck := make(chan struct{})
+	go func() {
+		tick := time.NewTicker(time.Second)
+		defer tick.Stop()
+		for {
+			select {
+			case now := <-tick.C:
+				health.checkSources(now)
+			case <-stopCheck:
+				return
+			}
+		}
+	}()
+
 	return &Server{
 		httpServer: newHTTPServer(mux),
 		listener:   ln,
 		sub:        sub,
 		notifier:   notifier,
+		stopCheck:  stopCheck,
 	}, nil
 }
 
@@ -136,6 +156,7 @@ func (s *Server) Serve() error {
 // http.Server.Shutdown does not track, since they are hijacked), and
 // gracefully shuts down the HTTP server.
 func (s *Server) Close(ctx context.Context) error {
+	s.stopOnce.Do(func() { close(s.stopCheck) })
 	s.sub.Disconnect()
 	s.notifier.Close()
 	return s.httpServer.Shutdown(ctx)

@@ -29,6 +29,8 @@ place名(`/dump?place=`・`/metrics`のplaceラベル・`/ws`の`p`)はファー
 - 上位の機器が戻ったら、まだ記録していない秒から上位の機器に戻します。戻った機器がブローカー越しに送ってくる溜まり分のうち、下位の機器で記録済みの秒は捨てます。1つの秒に記録する値はいつも1つで、`/metrics`・`/dump`・`/ws`とも同じです。
 - 判定は値の時刻`t`だけで行います。receiverを再起動した直後は、下位の機器の値が先に届いても、プライマリを10秒待ちます。
 - 今どの機器の値を使っているかは、`/metrics`の`power_freq_source_active`で分かります。
+- 下位の機器は、ふだんは送っていなくてかまいません。プライマリが送っている間は、下位の機器がいなくても何も言いません。
+- プライマリが10秒(receiverの時計で)何も送ってこなくなると、ログに`ERROR`を出し、`power_freq_primary_down`を1にします。そのとき送ってきている下位の機器があればその機器に切り替えたことを、どれも送ってきていなければそのことをログに出し、後者では`power_freq_no_source`も1にします。プライマリが戻ればログに出し、どちらも0に戻ります。機器が1台のplaceでは、止まると両方が1になります。
 
 周波数情報の受信はMQTT subscribeのみに対応しています(旧HTTP+MD5署名方式の`/frecv`エンドポイントは廃止)。送信側(ファーム)がまだHTTP方式のままの場合は先にMQTT publishへ移行してください。トピック/ペイロードの契約はESP8266ファーム(`firm/ESP8266/src/MqttUplink.cpp`)・CH32V003のPython送信(`firm/CH32V003/host/freq_mqtt_sender.py`)と共通で、トピック`power/freq/<place>`にJSON `{"t":<epoch秒>,"f":<周波数>}`をQoS1・retain=trueでpublishする形式です。
 
@@ -115,6 +117,8 @@ WantedBy=multi-user.target
 |---|---|---|
 | `power_freq_last_epoch_seconds{place}` | gauge | 機器から受け取った値のうち一番新しい`t`。溜まり分や重複が後から届いても戻りません。複数の機器があるplaceでは、使っていない機器の値も数えます |
 | `power_freq_source_active{place}` | gauge | そのplaceで、一番新しく記録した値を送ってきた機器なら1、ほかの機器は0 |
+| `power_freq_primary_down{place}` | gauge | placeのプライマリ(機器が1台ならその機器)が10秒何も送ってきていなければ1。`device`ラベルは付きません |
+| `power_freq_no_source{place}` | gauge | placeのどの機器も10秒何も送ってきていなければ1(何も記録できていない)。`device`ラベルは付きません |
 | `power_freq_ch32v_boots_total{place}` | counter | errorトピックの`ch32v_boot`(CH32V003が起動し直した)の回数。同じ`t`の重複は1回と数えます |
 | `power_freq_ch32v_watchdog_boots_total{place}` | counter | そのうち`rst`に`iwdg`を含むもの(CH32V003がウォッチドッグで起動し直した) |
 | `power_freq_status_epoch_seconds{place}` | gauge | 受け取ったstatusのうち一番新しいものの`t` |
@@ -125,14 +129,17 @@ WantedBy=multi-user.target
 | `power_freq_error{place,type,key}` | gauge | その種類の一番新しいイベントの数値の項目(`no_zerocross_signal`の判定値`sc`・`th`など) |
 | `power_freq_error_info{place,type,key,value}` | gauge | 同じく文字列の項目(`ch32v_boot`の`rst`など)。数値は常に1 |
 
-センサーが止まっても、エラーも再起動も出さずに値が来なくなるだけのことがあるので(USB-UARTが止まったときなど)、止まったことは`power_freq_last_epoch_seconds`で見ます。知らせる仕組みはreceiverには無いので、スクレイプする側で決めます。vmalert・Prometheusのルールの例:
+センサーが止まっても、エラーも再起動も出さずに値が来なくなるだけのことがあるので(USB-UARTが止まったときなど)、止まったことは`power_freq_primary_down`と`power_freq_no_source`で見ます(receiverのログにも`ERROR`が出ます)。`power_freq_last_epoch_seconds`は機器ごとなので、ふだんいない下位の機器でも0のままになり、アラートには向きません。receiverにはログ以外に知らせる仕組みは無いので、スクレイプする側で決めます。vmalert・Prometheusのルールの例:
 
 ```yaml
 groups:
   - name: freqwatch
     rules:
-      - alert: FreqSensorSilent
-        expr: time() - power_freq_last_epoch_seconds > 120
+      - alert: FreqPrimaryDown
+        expr: power_freq_primary_down == 1
+        for: 1m
+      - alert: FreqNoSource
+        expr: power_freq_no_source == 1
         for: 1m
       - alert: FreqCh32vWatchdogReset
         expr: increase(power_freq_ch32v_watchdog_boots_total[15m]) > 0
