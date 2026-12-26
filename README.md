@@ -116,7 +116,7 @@ WantedBy=multi-user.target
 | 名前 | 種類 | 内容 |
 |---|---|---|
 | `power_freq_last_epoch_seconds{place}` | gauge | 機器から受け取った値のうち一番新しい`t`。溜まり分や重複が後から届いても戻りません。複数の機器があるplaceでは、使っていない機器の値も数えます |
-| `power_freq_source_active{place}` | gauge | そのplaceで、一番新しく記録した値を送ってきた機器なら1、ほかの機器は0 |
+| `power_freq_source_active{place}` | gauge | そのplaceで、一番新しく記録した値を送ってきた機器なら1、ほかの機器は0。どの機器も送ってきていない間(`power_freq_no_source`が1)は全部0 |
 | `power_freq_primary_down{place}` | gauge | placeのプライマリ(機器が1台ならその機器)が10秒何も送ってきていなければ1。`device`ラベルは付きません |
 | `power_freq_no_source{place}` | gauge | placeのどの機器も10秒何も送ってきていなければ1(何も記録できていない)。`device`ラベルは付きません |
 | `power_freq_ch32v_boots_total{place}` | counter | errorトピックの`ch32v_boot`(CH32V003が起動し直した)の回数。同じ`t`の重複は1回と数えます |
