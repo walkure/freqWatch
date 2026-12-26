@@ -25,7 +25,7 @@ go vet ./...
 node --test html/chartData.test.mjs html/index.test.mjs   # frontend tests (Node 18+, no install step)
 ```
 
-There is no separate lint/format tooling configured beyond `gofmt`/`go vet`. `-race` does not work in this dev environment (Windows/mingw gcc mismatch causes a 0xC0000139 crash) — not a code issue, just can't be used here.
+There is no separate lint/format tooling configured beyond `gofmt`/`go vet`. `-race` does not work in the Windows dev environment (Windows/mingw gcc mismatch causes a 0xC0000139 crash) — not a code issue; run `go test -race ./...` on a Linux machine instead (all packages pass there; it found a test-only race on `testHookBeforeSubscribe` in 2026-12, now an `atomic.Pointer`).
 
 ## Runtime configuration
 

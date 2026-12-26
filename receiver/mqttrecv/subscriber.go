@@ -7,6 +7,7 @@ import (
 	"log"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
@@ -158,8 +159,9 @@ func (s *Subscriber) connectRetryInterval() time.Duration {
 
 // testHookBeforeSubscribe, if set (tests only), runs in onConnect before the
 // subscribe, to widen the window in which the broker delivers the queued
-// messages of a persistent session ahead of Subscribe.
-var testHookBeforeSubscribe func()
+// messages of a persistent session ahead of Subscribe. Atomic because the
+// test resets it while a subscriber's onConnect may still be reading it.
+var testHookBeforeSubscribe atomic.Pointer[func()]
 
 // onConnect is invoked by the client on its own goroutine for every
 // (re)connect, so it is safe to block here while retrying the subscribe.
@@ -167,8 +169,8 @@ func (s *Subscriber) onConnect(c mqtt.Client) {
 	topic := s.cfg.TopicPrefix + "#"
 	log.Printf("MQTT: connected as %s, subscribing %s\n", s.cfg.ClientID, topic)
 
-	if testHookBeforeSubscribe != nil {
-		testHookBeforeSubscribe()
+	if hook := testHookBeforeSubscribe.Load(); hook != nil {
+		(*hook)()
 	}
 
 	for {

@@ -123,8 +123,9 @@ func TestSubscriber_PersistentSessionBacklog(t *testing.T) {
 	}
 
 	// Second run, same client ID, subscribe delayed past the redelivery.
-	testHookBeforeSubscribe = func() { time.Sleep(500 * time.Millisecond) }
-	defer func() { testHookBeforeSubscribe = nil }()
+	delay := func() { time.Sleep(500 * time.Millisecond) }
+	testHookBeforeSubscribe.Store(&delay)
+	defer testHookBeforeSubscribe.Store(nil)
 	second := NewSubscriber(cfg, callback)
 	second.Start()
 	defer second.Disconnect()
