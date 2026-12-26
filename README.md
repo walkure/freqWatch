@@ -134,7 +134,13 @@ groups:
         expr: increase(power_freq_error_events_total{type="no_zerocross_signal"}[5m]) > 0
 ```
 
-statusとerrorの項目はファームが送ったものをそのまま出すので、ESP8266とESP32で違います(意味は`firm/ESP8266/CLAUDE.md`の「MQTT contract」と`firm/ESP32/README.md`)。statusは一番新しいものだけを出し、retainで後から届く古いstatusでは戻りません。新しいstatusに無くなった項目は消えます。statusの値の多くは送信側の起動からの累計なので、増え方は`increase()`などで見てください。`power_freq_status_epoch_seconds`が古いままなら、表示されている値も古いものです。
+statusとerrorの項目はファームが送ったものをそのまま出すので、送る機器によって違います。意味は次にあります。
+
+- ESP8266: `firm/ESP8266/README.md`の「errorトピック」「statusトピック」
+- CH32V003のPython送信: 同じ表に加え、Pythonだけの項目(`sro`・`ej`・`emax`・`ehi`など)は`firm/CH32V003/host/README.md`
+- ESP32: `firm/ESP32/README.md`
+
+文字列の項目が空(`BOOT`行をまだ見ていないときの`rst`など)なら、`power_freq_status_info`には出しません。statusは一番新しいものだけを出し、retainで後から届く古いstatusでは戻りません。新しいstatusに無くなった項目は消えます。statusの値の多くは送信側の起動からの累計なので、増え方は`increase()`などで見てください。`power_freq_status_epoch_seconds`が古いままなら、表示されている値も古いものです。
 
 receiverが止まっている間の`ch32v_boot`などのerrorは、再起動後にブローカーの溜まり分として届いて数えられます。receiver自体が止まったことは、スクレイプ側の`up`で見てください。
 

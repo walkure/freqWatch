@@ -227,6 +227,18 @@ func Test_deviceHealth_limits(t *testing.T) {
 	assertNotContains(t, out, `key="long"`)
 }
 
+func Test_deviceHealth_stringFields(t *testing.T) {
+	h := newDeviceHealth([]string{"kyoto"})
+	h.statusMessage("kyoto", aux(1798000000, "", nil, map[string]string{
+		"rst":  "", // before any BOOT line: "not known"
+		"long": strings.Repeat("x", maxAuxStringLen+1),
+		"ok":   strings.Repeat("x", maxAuxStringLen),
+	}))
+	out := healthOutput(h)
+	assertContains(t, out, `power_freq_status_info{place="kyoto",key="ok",value="`+strings.Repeat("x", maxAuxStringLen)+`"} 1`)
+	assertNotContains(t, out, `key="rst"`, `key="long"`)
+}
+
 func Test_deviceHealth_escapesLabels(t *testing.T) {
 	h := newDeviceHealth([]string{"kyoto"})
 	h.statusMessage("kyoto", aux(1798000000, "", map[string]string{`a"b`: "1"}, map[string]string{"s": "x\\y\"z\nw"}))

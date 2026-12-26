@@ -153,8 +153,10 @@ func (h *deviceHealth) errorMessage(place string, msg *mqttrecv.AuxMessage) {
 }
 
 // limitAux returns a copy of msg without the fields that would make bad
-// series: string values longer than maxAuxStringLen, and anything past
-// maxAuxFields fields (by key order, so the choice is stable).
+// series: empty strings (the firmware sends "" for "not known", e.g. rst
+// before any BOOT line, and an empty label value is the same as no label),
+// string values longer than maxAuxStringLen, and anything past maxAuxFields
+// fields (by key order, so the choice is stable).
 func limitAux(msg *mqttrecv.AuxMessage) *mqttrecv.AuxMessage {
 	out := &mqttrecv.AuxMessage{
 		Epoch:   msg.Epoch,
@@ -174,7 +176,7 @@ func limitAux(msg *mqttrecv.AuxMessage) *mqttrecv.AuxMessage {
 		if n >= maxAuxFields {
 			break
 		}
-		if v := msg.Strings[k]; len(v) <= maxAuxStringLen {
+		if v := msg.Strings[k]; v != "" && len(v) <= maxAuxStringLen {
 			out.Strings[k] = v
 			n++
 		}
