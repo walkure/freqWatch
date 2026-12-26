@@ -1,6 +1,7 @@
 package e2e_test
 
 import (
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
@@ -66,6 +67,28 @@ func TestE2E_PlaceTable_RenamesDevice(t *testing.T) {
 	assertOnlyDatum(t, got, want)
 
 	assertDumpNotFound(t, base, "dev-renamed")
+}
+
+// A retained reading left by a sensor that stopped long ago is delivered on
+// subscribe with the retain flag, and must not be recorded; the next live
+// reading is.
+func TestE2E_StaleRetained_NotStored(t *testing.T) {
+	broker := startTestBroker(t)
+	pub := newTestPublisher(t, broker)
+	stale := databin.FreqDatum{Epoch: time.Now().Unix() - 3600, Freq: 60.07}
+	publishDatum(t, pub, "osaka", stale) // retained, before the receiver exists
+	publishRaw(t, pub, topicPrefix+"osaka/status", []byte(fmt.Sprintf(`{"t":%d,"up":1}`, stale.Epoch)))
+
+	base := startTestServer(t, broker)
+	// Let the subscribe (and the retained delivery) happen before the live
+	// reading, or the live one would replace the retained copy.
+	time.Sleep(2 * time.Second)
+	assertDumpNotFound(t, base, "osaka")
+
+	fresh := databin.FreqDatum{Epoch: time.Now().Unix(), Freq: 60.08}
+	publishDatum(t, pub, "osaka", fresh)
+	assertOnlyDatum(t, pollDump(t, base, "osaka"), fresh)
+	waitForMetrics(t, base, `power_freq_status_epoch_seconds{place="osaka",device="osaka"} 0`)
 }
 
 func assertDumpNotFound(t *testing.T, base, place string) {

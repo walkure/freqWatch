@@ -192,9 +192,9 @@ func (s *Subscriber) onMessage(_ mqtt.Client, msg mqtt.Message) {
 	if device, suffix, ok := auxiliaryTopicDevice(s.cfg.TopicPrefix, msg.Topic()); ok {
 		switch suffix {
 		case "/status":
-			s.onAux(device, msg, s.statusCallback)
+			s.onAux(device, msg, s.statusCallback, staleRetainedStatus)
 		case "/error":
-			s.onAux(device, msg, s.errorCallback)
+			s.onAux(device, msg, s.errorCallback, staleRetainedReading)
 		}
 		return
 	}
@@ -211,9 +211,13 @@ func (s *Subscriber) onMessage(_ mqtt.Client, msg mqtt.Message) {
 		return
 	}
 
-	datum, err := parsePayload(msg.Payload(), place.Nominal, time.Now())
+	now := time.Now()
+	datum, err := parsePayload(msg.Payload(), place.Nominal, now)
 	if err != nil {
 		log.Printf("MQTT: invalid payload on topic %q: %v\n", msg.Topic(), err)
+		return
+	}
+	if staleRetained(msg, datum.Epoch, now, staleRetainedReading) {
 		return
 	}
 
@@ -225,7 +229,7 @@ func (s *Subscriber) onMessage(_ mqtt.Client, msg mqtt.Message) {
 // onAux decodes a /status or /error message of a configured place and hands
 // it to cb. Unknown devices are dropped silently: their readings are already
 // logged once by logUnknownDevice.
-func (s *Subscriber) onAux(device string, msg mqtt.Message, cb AuxCallback) {
+func (s *Subscriber) onAux(device string, msg mqtt.Message, cb AuxCallback, staleAfter time.Duration) {
 	if cb == nil {
 		return
 	}
@@ -233,12 +237,47 @@ func (s *Subscriber) onAux(device string, msg mqtt.Message, cb AuxCallback) {
 	if !ok {
 		return
 	}
-	aux, err := parseAuxPayload(msg.Payload(), time.Now())
+	now := time.Now()
+	aux, err := parseAuxPayload(msg.Payload(), now)
 	if err != nil {
 		log.Printf("MQTT: invalid payload on topic %q: %v\n", msg.Topic(), err)
 		return
 	}
+	if staleRetained(msg, aux.Epoch, now, staleAfter) {
+		return
+	}
 	cb(place.ID, device, aux)
+}
+
+// A retained message is delivered again on every (re)subscribe, and it is
+// the publisher's last message, however old: a sensor that stopped days ago
+// would have its last reading recorded (and stored long-term) once per
+// receiver start or reconnect, and its last status shown as current. Such a
+// message is dropped when its t is older than these. They never carry
+// anything else: the persistent session delivers every message published
+// while the receiver was away as an ordinary (not retained) message, and a
+// live publisher's retained message is a second or so old.
+const (
+	// staleRetainedReading is for readings (sent every second) and errors
+	// (not retained by the firmware at all). It equals httpsv's
+	// failoverAfter: older than that, the device counts as silent anyway.
+	staleRetainedReading = 10 * time.Second
+	// staleRetainedStatus is for /status, sent once a minute.
+	staleRetainedStatus = 3 * time.Minute
+)
+
+// staleRetained reports (and logs) whether msg is a retained copy whose t is
+// more than staleAfter before now.
+func staleRetained(msg mqtt.Message, epoch int64, now time.Time, staleAfter time.Duration) bool {
+	if !msg.Retained() {
+		return false
+	}
+	age := now.Sub(time.Unix(epoch, 0))
+	if age <= staleAfter {
+		return false
+	}
+	log.Printf("MQTT: dropping retained message on topic %q: t=%d is %s old\n", msg.Topic(), epoch, age.Truncate(time.Second))
+	return true
 }
 
 // parseAuxPayload decodes a /status or /error payload, applying the same

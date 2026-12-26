@@ -17,7 +17,8 @@ func TestE2E_Failover(t *testing.T) {
 	pub := newTestPublisher(t, broker)
 
 	const pFreq, sFreq = 60.001, 60.002
-	now := time.Now().Unix() - 60
+	// Current t: a retained copy older than 10 s is dropped by design.
+	now := time.Now().Unix()
 	// publishDatum retains, and the broker keeps only the last retained
 	// message per topic: make sure the receiver is subscribed before the
 	// sequence that matters.

@@ -116,12 +116,14 @@ func Test_parsePayload(t *testing.T) {
 // fakeMessage is the minimum of mqtt.Message that onMessage reads.
 type fakeMessage struct {
 	mqtt.Message
-	topic   string
-	payload []byte
+	topic    string
+	payload  []byte
+	retained bool
 }
 
 func (m fakeMessage) Topic() string   { return m.topic }
 func (m fakeMessage) Payload() []byte { return m.payload }
+func (m fakeMessage) Retained() bool  { return m.retained }
 
 func Test_onMessage_placeTable(t *testing.T) {
 	type got struct {
@@ -225,4 +227,58 @@ func Test_onMessage_auxiliaryWithoutCallback(t *testing.T) {
 	// Must not panic with no callbacks registered.
 	s.onMessage(nil, fakeMessage{topic: "power/freq/esp-a/error", payload: []byte(`{"t":1723200000,"type":"ch32v_boot"}`)})
 	s.onMessage(nil, fakeMessage{topic: "power/freq/esp-a/status", payload: []byte(`{"t":1723200000,"up":1}`)})
+}
+
+// A retained message older than its limit is dropped; a fresh retained one,
+// and any non-retained one however old (the persistent session's backlog),
+// is passed on.
+func Test_onMessage_staleRetained(t *testing.T) {
+	type got struct {
+		kind  string
+		epoch int64
+	}
+	var gots []got
+	s := NewSubscriber(Config{
+		TopicPrefix: "power/freq/",
+		Places:      Places{"esp-a": {ID: "kyoto", Nominal: 60}},
+	}, func(_, _ string, d *databin.FreqDatum) { gots = append(gots, got{"reading", d.Epoch}) })
+	s.OnStatus(func(_, _ string, m *AuxMessage) { gots = append(gots, got{"status", m.Epoch}) })
+	s.OnError(func(_, _ string, m *AuxMessage) { gots = append(gots, got{"error", m.Epoch}) })
+
+	now := time.Now().Unix()
+	for _, m := range []struct {
+		topic    string
+		epoch    int64
+		retained bool
+		kind     string
+	}{
+		{"power/freq/esp-a", now - 86400, true, "reading"},        // days-old retained: dropped
+		{"power/freq/esp-a", now - 30, true, "reading"},           // dropped
+		{"power/freq/esp-a", now - 2, true, "reading"},            // fresh retained: kept
+		{"power/freq/esp-a", now - 86400, false, "reading"},       // backlog: kept
+		{"power/freq/esp-a/status", now - 86400, true, "status"},  // dropped
+		{"power/freq/esp-a/status", now - 120, true, "status"},    // within 3 min: kept
+		{"power/freq/esp-a/status", now - 86400, false, "status"}, // kept
+		{"power/freq/esp-a/error", now - 30, true, "error"},       // dropped
+		{"power/freq/esp-a/error", now - 30, false, "error"},      // kept
+	} {
+		var payload string
+		switch m.kind {
+		case "reading":
+			payload = fmt.Sprintf(`{"t":%d,"f":60.01}`, m.epoch)
+		case "status":
+			payload = fmt.Sprintf(`{"t":%d,"up":1}`, m.epoch)
+		case "error":
+			payload = fmt.Sprintf(`{"t":%d,"type":"no_zerocross_signal","detail":0}`, m.epoch)
+		}
+		s.onMessage(nil, fakeMessage{topic: m.topic, payload: []byte(payload), retained: m.retained})
+	}
+	want := []got{
+		{"reading", now - 2}, {"reading", now - 86400},
+		{"status", now - 120}, {"status", now - 86400},
+		{"error", now - 30},
+	}
+	if !reflect.DeepEqual(gots, want) {
+		t.Errorf("got %v, want %v", gots, want)
+	}
 }
