@@ -67,6 +67,8 @@ ESP8266ファームと同じサブトピックに送ります。ただし中身�
   - `mq`(送信待ちの件数)、`wcon`(Wi-FiでIPを取った回数)、`stit`・`smqtt`・`supl`・`smain`(lwIP・esp-mqtt・uplink・測定の各タスクのスタックの残りの最小値、バイト)
   - 回数の項目は起動からの累計です(再接続では0に戻りません)。増え方を見てください。
 
+測定値の性質(水晶の誤差、1秒ごとのノイズ、Arduino版の窓のずれ)と、他の基板と比べるときの注意は[MEASUREMENT_NOTES.md](MEASUREMENT_NOTES.md)にまとめています。
+
 `/metrics`(Prometheus形式)は今までどおり端末から直接返します。
 
 ## LCDライブラリについて
