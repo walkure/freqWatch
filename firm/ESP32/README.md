@@ -15,7 +15,7 @@ pio device monitor -p COMx -b 115200
 - sdkconfigを変えるときは`sdkconfig.defaults`に書きます。生成される`sdkconfig.esp32dev`はgitに入れていません(`sdkconfig.defaults`を変えたら消してから作り直してください)。
 - mDNSはESP-IDFのコンポーネントマネージャーで取ります(`src/idf_component.yml`、版は`dependencies.lock`)。
 - esptoolが`No module named 'intelhex'`で止まったら、PlatformIOのPython環境に入れてください(`~/.platformio/penv/Scripts/python -m pip install intelhex`)。
-- Arduino版は`6676593`にあります。
+- Arduino版は`a144d4a`にあります。
 - `EdgeWindower`・`EdgeFilter`(ESP-IDFに依存しない部分)のテストは`pio test -e native`でPC上で走ります。
 - 試したこと・やめたことの記録は[DEVLOG.md](DEVLOG.md)にあります。
 
