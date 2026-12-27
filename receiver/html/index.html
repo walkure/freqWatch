@@ -6,6 +6,12 @@
 <meta property="og:type" content="website" />
 <meta property="og:description" content="Monitor power frequency in Japan(Kyoto and Tokyo)" />
 <title>Monitor power frequency in Japan</title> 
+<style>
+/* the chart fills this box (Chart.js keeps no aspect ratio, see freqWatch.js) */
+#freqChart-box { position: relative; height: 40vh; width: 80vw; }
+/* the graph image is 1536px wide: shrink it to fit narrower windows */
+#freqgraph-image { max-width: 100%; height: auto; }
+</style>
 </head>
 <body>
 
@@ -19,8 +25,8 @@ Tokyo:<span id="freq-tokyo-placeholder">data waiting...</span>
 </table>
 
 <div id="errors-placeholder">---</div>
-<div class="chart-container" style="height:40vh; width:80vw; display: inline-block;">    
-<canvas id="freqChart"></canvas>
+<div class="chart-container">
+<div id="freqChart-box"><canvas id="freqChart"></canvas></div>
 <button type="button" onclick="resetZoon();"> reset zoom / pan </button>
 <button type="button" onclick="reInitChart();"> re-init chart </button>
 </div>

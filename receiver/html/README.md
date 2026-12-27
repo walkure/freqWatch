@@ -8,7 +8,7 @@ freqWatchの静的フロントエンド(`index.html`)。Goのバイナリとは�
 
 ## ほかのページに埋め込む
 
-同じグラフを別のサイトのページにも出せる。そのページには`index.html`と同じidの要素(`freqChart`, `current-users`, `freq-kyoto-placeholder`, `freq-tokyo-placeholder`, `errors-placeholder`, `freqgraph-image`)とChart.js類を置き、JSは配信元からそのまま読み込む:
+同じグラフを別のサイトのページにも出せる。そのページには`index.html`と同じidの要素(`freqChart`, `current-users`, `freq-kyoto-placeholder`, `freq-tokyo-placeholder`, `errors-placeholder`, `freqgraph-image`)とChart.js類を置き、JSは配信元からそのまま読み込む。チャートは`canvas`の親要素いっぱいに描く(縦横比を固定しない)ので、`canvas`は高さを指定した`position: relative`の箱に単独で入れる(`index.html`の`#freqChart-box`。ボタンなどは箱の外に置く):
 
 ```html
 <script type="module" src="https://www2.zxvf.jp/freqWatch/chartData.js"></script>

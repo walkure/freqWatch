@@ -5,7 +5,10 @@
 // README.md "ほかのページに埋め込む"). Such a page needs the elements looked up here (freqChart, current-users,
 // freq-kyoto-placeholder, freq-tokyo-placeholder, errors-placeholder,
 // freqgraph-image), the Chart.js libraries, and chartData.js loaded as a
-// module; then it loads this script and, once the DOM is ready, starts it:
+// module. The chart fills the canvas's parent, so put the canvas alone in a
+// box with a height and position: relative (index.html's #freqChart-box; any
+// buttons go outside it). Then load this script and, once the DOM is ready,
+// start it:
 //
 //   <script type="module" src="chartData.js"></script>
 //   <script src="freqWatch.js"></script>
@@ -41,6 +44,9 @@ function setupChart(){
             }]
         },
         options :{
+            // Fill the height the page gives the canvas's parent, instead of
+            // a fixed 2:1 shape that leaves a gap below in a short, wide box.
+            maintainAspectRatio: false,
             pointRadius: 1,
             scales: {
                 x: {
