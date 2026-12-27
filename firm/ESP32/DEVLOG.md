@@ -97,14 +97,41 @@ ESP32ファームで試したこと・測ったこと・やめたことの記録
 
 - ESP8266と同じトピックに送る(receiverは機器を区別せず読み飛ばすので、receiverの変更は要らない)。
   - status: `power/freq/<機器ID>/status`、QoS1・retain、毎分23秒(とNTPに合った最初の秒)。項目はREADMEの「status・error」の節。トピックはESP8266と揃えたが、項目はESP32独自。ESP8266と同じ名前は同じ意味にとどめ、意味が違うものには別の名前を付けた(12/26、`rst`→`esprst`、`nosig`→`nosigs`、`ntpn`→`ntpsyn`、`ntpd`→`ntpofs`、`ntpp`→`ntppend`。実機に出す前なので受け手の側の移行は要らない)。リセットの理由・RSSI・ヒープ・各タスクのスタックの残り・エッジと区切りの数え上げ・SNTPの記録を載せ、実機の確かめを受け手の側で記録できるようにした。
-  - error: `type: "no_zerocross_signal"`だけ。最後のエッジから1.5秒以上空いている間、毎秒送る(retainしない)。値が来ないとき、受け手の側で「入力が無い」と「ネットワークが切れた」を区別するため。CH32V003の`ch32v_boot`にあたるものは無い(起動はstatusの`rst`と`up`で分かる)。
+  - error: `type: "no_zerocross_signal"`だけ。最後のエッジから1.5秒以上空いている間、毎秒送る(retainしない)。値が来ないとき、受け手の側で「入力が無い」と「ネットワークが切れた」を区別するため。CH32V003の`ch32v_boot`にあたるものは無い(起動はstatusの`esprst`と`up`で分かる)。
 - statusのJSON(768バイト)を組み立ててprintfするので、`app_main`のスタックを8192バイトにした(既定3584)。
 
-## 9. まだ確かめていないこと
+## 9. 実機に初めて書いた(12/27〜28)
 
-- ESP-IDF版は、ここまで全部ビルドとPCのテストだけで、実機では動かしていない。実機での確かめは、ESP32専用のWireGuardの鍵とピア、`test/freq/`の宛先、テスト用のAPで行う(今使っているAPは止めない)。見ること:
-  - 各タスクのスタックの残り(WireGuardのハンドシェイク・鍵の更新の後)、LCD、`/metrics`、APの停止とブローカーの停止からの復帰
+12/27、COM5につないだ本番の基板にESP-IDF版を書いた。本番の基板はもうESP32からの観測値を送っていない(受け手はESP8266・CH32V003の系統で回っている)ので、欠けは気にしなくてよい、トピックも`power/freq/`のままでよい、というのがユーザーの判断。ESP-IDF版もArduino版のMQTT化も、実機で動かしたのはこれが初めてで、2つの不具合が出た。
+
+### Wi-FiでIPを取った直後に毎回落ちる(起動ループ)
+
+- `LoadProhibited`(アドレス0の読み出し)で落ち、再起動を繰り返した。バックトレースを全部addr2lineにかけると、`esp_wireguard_connect()`の中の`netif_add()`→`netif_set_addr()`→lwIPの拡張状態通知→esp_netifの`netif_callback_fn`→`esp_netif_internal_dhcpc_cb`。
+- 原因: ESP-IDF 5.xのesp_netifは、lwIPの全インターフェースに1つの通知処理を登録していて、IPv4のアドレスが変わると`netif->state`を自分の`esp_netif_t`だと思って読む(PPPかブリッジを有効にしたときだけ`client_data`の方を見る)。esp_wireguardは`state`に自分の`wireguard_device`を入れているので、そこを`esp_netif_t`として読み、たまたまNULLの欄を辿って落ちた。lwIPの約束では`state`はドライバが自由に使ってよい欄なので、決めつけているのはESP-IDFの側。ただesp_wireguardはESP-IDF向けのライブラリなので、合わせるのはライブラリの側と判断した。Arduino版(ESP-IDF 4.4)とESP8266には、この全インターフェース向けの通知が無いので起きない。
+- 直し方: forkの`walkure/v0.4.8`に`9f1b55e`を足した(コミットメッセージに調べた経緯と選んだ理由を英語で書いた)。アドレス無しで`netif_add()`し(変化が無いので通知が出ない)、`state`を一瞬NULLにしてからアドレスを設定して戻す。esp_netifは`state`がNULLなら「自分のものではない」として素通りする。
+- 他に考えて選ばなかったもの:
+  - `wireguard_device`を`state`ではなく`client_data`に置く: 空きの欄(`CONFIG_LWIP_NUM_NETIF_CLIENT_DATA`、既定0)が要る。ESP8266のArduino coreはコンパイル済みのlwIPで欄が0。Arduino-ESP32 3.xもESP-IDFがコンパイル済みで設定を変えられず、PPPが有効だと唯一の欄をesp_netifが使っていて、番号をもらうとアサートで止まる。
+  - `esp_netif_new()`と独自のネットワークスタックの設定で作る: ESP-IDF 5.xの正規のやり方で根本からの直し方だが、ESP8266とは別のESP-IDF専用の道筋が大きくなる。
+  - ESP32の`sdkconfig`でPPPかブリッジを有効にし、esp_netifに`client_data`を見させる: ライブラリのバグが残り、Arduino-ESP32では使えない(この案は別に試す)。
+  - 選んだ方法は設定が要らず、esp_netifが`state`と`client_data`のどちらを見ていても通り、通知の無い環境(ESP-IDF 4.x、ESP8266)では何もしない。塞いでいないのは、後から外で`netif_set_addr()`を呼ばれたときと、IPv6のアドレスが付いたとき(esp_netifのIPv6の経路も同じく`state`を読む)。esp_wireguardの今の使い方ではどちらも起きない。
+- ESP8266は`473ab60`のまま。この修正はESP8266では何もしないので、急いで揃えない。
+
+### トンネルは張れるのに、中を何も通らない
+
+- 起動ループが止まった後、MQTTは15秒ごとに接続のタイムアウト、ブローカへのpingは送信そのものが失敗(`ping_sock: send error`)。ブローカ側の`wg show`ではハンドシェイクが成立していて、受信540B・送信276B。これはハンドシェイクの開始148B×3+ESP32からのキープアライブ32B×3と、応答92B×3にちょうど合う。つまり鍵の交換はできていて、中身のパケットだけがトンネルに入っていなかった。
+- 原因: esp_wireguardはピア1つに許可するIPを`CONFIG_WIREGUARD_MAX_SRC_IPS`個(既定1)しか持たない。`esp_wireguard_init()`が自分のアドレス/32を入れて枠が埋まり、ブローカのサブネットを足す`esp_wireguard_add_allowed_ip()`は失敗していた(戻り値を見ていなかった)。ブローカ宛てがどのピアにも当たらず、送る前に捨てられていた。
+- ESP8266は`build_flags = -D CONFIG_WIREGUARD_MAX_SRC_IPS=2`を指定していたが、ESP32はArduino版でMQTT化したときから抜けていた。`platformio.ini`に同じ指定を足し、ライブラリにも渡ることをコンパイルのコマンドで確かめた。足すのに失敗したらログに出すようにした。
+- 結果: 起動から約10秒でMQTTにつながり、ブローカで`mosquitto_sub`すると値が毎秒、statusがretainで届いた。値は60.00〜60.02Hz、`rej`・`wfitd`・`wfitx`・`wedge`はどれも0、各タスクのスタックの残りは3.9KB以上。
+
+### 気づいたこと
+
+- 書き込みの後、esptoolのRTSによるリセットではアプリが起動せず、シリアルに何も出ないことがある。手でリセットすれば起動する。
+- 電源を入れて起動すると、`esprst`が`wdt`になる。この基板は電源投入の直後にRTCのウォッチドッグのリセット(`RTCWDT_RTC_RESET`)がもう一度入るため。異常ではないが紛らわしい。
+
+## 10. まだ確かめていないこと
+
+- 実機で長く動かしての確かめ:
+  - 各タスクのスタックの残り(WireGuardの鍵の更新の後も)、LCD、`/metrics`、APの停止とブローカーの停止からの復帰(APの停止はテスト用のAPで行い、今使っているAPは止めない)
   - 1秒の値のノイズがどこまで下がったか(MEASUREMENT_NOTESと同じく、窓を合わせて他の基板と比べる)。重複・欠けに伴う高い・低いの組が消えたか
   - `wfitd`・`wedge`・`rej`の増え方と時間帯
   - SNTPの補正量(`ntpofs`)、省電力を切ったことと送信を秒の中ほどに寄せたことの効き目
-- 本番のESP32は今も旧HTTPのreceiverに送っている。新しいファームを書き込むのは、receiverをMQTTに切り替えるときと同時にする。

@@ -497,7 +497,11 @@ void uplinkLoopOnce() {
   if (linkStage != LinkStage::Idle && (uint32_t)(nowMs() - lastStageCheckMs) >= STAGE_CHECK_INTERVAL_MS) {
     lastStageCheckMs = nowMs();
     if (linkStage == LinkStage::WaitPeer && peerUp()) {
-      runInTcpip(wgAddBrokerInTcpip);
+      esp_err_t addErr = runInTcpip(wgAddBrokerInTcpip);
+      if (addErr != ESP_OK) {
+        // 失敗するとブローカ宛てがどのピアにも当たらず、トンネルに何も流れない(CONFIG_WIREGUARD_MAX_SRC_IPS)
+        ESP_LOGE(TAG, "WireGuard add allowed_ip for the broker failed (%s)", esp_err_to_name(addErr));
+      }
       linkStage = LinkStage::WaitTime;
       startPing(); // トンネルが通ってからpingの死活監視を始める(最初は次の枠から)
     }
