@@ -112,7 +112,7 @@ ESP32ファームで試したこと・測ったこと・やめたことの記録
 - 他に考えて選ばなかったもの:
   - `wireguard_device`を`state`ではなく`client_data`に置く: 空きの欄(`CONFIG_LWIP_NUM_NETIF_CLIENT_DATA`、既定0)が要る。ESP8266のArduino coreはコンパイル済みのlwIPで欄が0。Arduino-ESP32 3.xもESP-IDFがコンパイル済みで設定を変えられず、PPPが有効だと唯一の欄をesp_netifが使っていて、番号をもらうとアサートで止まる。
   - `esp_netif_new()`と独自のネットワークスタックの設定で作る: ESP-IDF 5.xの正規のやり方で根本からの直し方だが、ESP8266とは別のESP-IDF専用の道筋が大きくなる。
-  - ESP32の`sdkconfig`でPPPかブリッジを有効にし、esp_netifに`client_data`を見させる: ライブラリのバグが残り、Arduino-ESP32では使えない(この案は別に試す)。
+  - ESP32の`sdkconfig`でPPPかブリッジを有効にし、esp_netifに`client_data`を見させる: ライブラリのバグが残り、Arduino-ESP32では使えない(実機で試した結果は下の「設定で避ける案も実機で試した」)。
   - 選んだ方法は設定が要らず、esp_netifが`state`と`client_data`のどちらを見ていても通り、通知の無い環境(ESP-IDF 4.x、ESP8266)では何もしない。塞いでいないのは、後から外で`netif_set_addr()`を呼ばれたときと、IPv6のアドレスが付いたとき(esp_netifのIPv6の経路も同じく`state`を読む)。esp_wireguardの今の使い方ではどちらも起きない。
 - ESP8266は`473ab60`のまま。この修正はESP8266では何もしないので、急いで揃えない。
 
@@ -122,6 +122,16 @@ ESP32ファームで試したこと・測ったこと・やめたことの記録
 - 原因: esp_wireguardはピア1つに許可するIPを`CONFIG_WIREGUARD_MAX_SRC_IPS`個(既定1)しか持たない。`esp_wireguard_init()`が自分のアドレス/32を入れて枠が埋まり、ブローカのサブネットを足す`esp_wireguard_add_allowed_ip()`は失敗していた(戻り値を見ていなかった)。ブローカ宛てがどのピアにも当たらず、送る前に捨てられていた。
 - ESP8266は`build_flags = -D CONFIG_WIREGUARD_MAX_SRC_IPS=2`を指定していたが、ESP32はArduino版でMQTT化したときから抜けていた。`platformio.ini`に同じ指定を足し、ライブラリにも渡ることをコンパイルのコマンドで確かめた。足すのに失敗したらログに出すようにした。
 - 結果: 起動から約10秒でMQTTにつながり、ブローカで`mosquitto_sub`すると値が毎秒、statusがretainで届いた。値は60.00〜60.02Hz、`rej`・`wfitd`・`wfitx`・`wedge`はどれも0、各タスクのスタックの残りは3.9KB以上。
+
+### 設定で避ける案も実機で試した(12/28)
+
+- ライブラリを修正前の`473ab60`に戻し、`sdkconfig.defaults`に`CONFIG_LWIP_PPP_SUPPORT=y`を足した版を、本体とは別の写しでビルドして書いた(PPPは使わない。esp_netifに`client_data`を見させるためだけ)。
+- 結果: 起動直後に落ちず、MQTTがつながり、ブローカで値とstatusが毎秒届いた。esp_netifが`client_data`を見るようになると、WireGuardのインターフェースは「自分のものではない」として素通りされることが実機でも確かめられた。
+- 代償:
+  - フラッシュ +24,868B(1,054,193B→1,079,061B、68.6%→70.3%)。使わないPPPのコードの分。
+  - 静的なRAM +8B。動いているときの空きヒープは本線より64B少ないだけ(158,584B→158,520B)で、`heapmin`は同じ版の中でも数百B動くので差は言えない。
+  - スタックの残りの最小値は本線と100B前後の差(lwIP 3.9KB、esp-mqtt 4.1KB、uplink 4.6KB、main 5.5KB)。
+- 採らなかった理由: RAMの代償はほぼ無いが、ライブラリのバグを使う側の設定で隠すことになり、Arduino-ESP32(設定を変えられない)では使えない。フラッシュも24KB増える。本線はライブラリを直した`9f1b55e`のまま。試した後、本線に書き戻して起動とMQTTを確かめた(空きヒープが本線の158,584Bに戻ったことでも区別できた)。
 
 ### 気づいたこと
 
