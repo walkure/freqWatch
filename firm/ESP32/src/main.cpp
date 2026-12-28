@@ -138,7 +138,7 @@ void sendStatus(time_t now)
                        "\"edges\":%lu,\"rej\":%lu,\"segs\":%lu,\"eovf\":%lu,\"nosigs\":%lu,"
                        "\"wout\":%lu,\"wnob\":%lu,\"wseg\":%lu,\"wtail\":%lu,\"whead\":%lu,\"wedge\":%lu,"
                        "\"wfitd\":%lu,\"wfitx\":%lu,\"witpx\":%lu,\"woffr\":%lu,\"wtrim\":%lu,\"wrst\":%lu,"
-                       "\"ntpsyn\":%lu,\"ntpa\":%lld,\"ntpofs\":%lld,\"ntppend\":%lld,\"mq\":%u,\"wcon\":%lu",
+                       "\"ntpsyn\":%lu,\"ntpa\":%lld,\"ntpofs\":%lld,\"ntppend\":%lld,\"ntpsv\":%d,\"ntpip\":\"%s\",\"mq\":%u,\"wcon\":%lu",
                        (long long)now, (long long)(mono / 1000000), resetReasonName(esp_reset_reason()), wifiRssi(),
                        (unsigned long)esp_get_free_heap_size(), (unsigned long)esp_get_minimum_free_heap_size(),
                        (unsigned long)c.accepted, (unsigned long)c.rejected, (unsigned long)c.segments,
@@ -148,6 +148,7 @@ void sendStatus(time_t now)
                        (unsigned long)w.fitDropped, (unsigned long)w.fitFallback, (unsigned long)w.interpFallback,
                        (unsigned long)w.offsetReset, (unsigned long)w.trimmed, (unsigned long)w.restarts,
                        (unsigned long)s.syncs, ntpAge, (long long)s.lastDeltaUs, (long long)s.pendingUs,
+                       s.lastServer, s.lastServerIp,
                        (unsigned)mqttUplinkQueueLength(), (unsigned long)wifiGotIpCount());
     for (size_t i = 0; i < STACK_TASK_COUNT && len > 0 && (size_t)len < sizeof(json); i++)
     {

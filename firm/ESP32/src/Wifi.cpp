@@ -15,6 +15,8 @@
 #include "esp_netif_sntp.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
+#include "esp_sntp.h"
+#include "lwip/timeouts.h"
 #include "freertos/FreeRTOS.h"
 #include "mdns.h"
 #include "nvs_flash.h"
@@ -37,6 +39,32 @@ portMUX_TYPE sntpMux = portMUX_INITIALIZER_UNLOCKED;
 uint32_t sntpSyncs = 0;
 int64_t sntpLastSyncMonoUs = 0;
 int64_t sntpLastDeltaUs = 0;
+int sntpLastServer = -1;
+uint32_t sntpLastServerIp = 0; // ネットワークバイト順
+
+// 返事をしたサーバを記録する。lwIPのタスクで動く。lwIPはsync_cbを呼んだ後で、返事をしたサーバの
+// reachabilityの最下位ビットを立てるので、onSntpSyncからは1ms後に呼んでその印を読む
+void recordSntpServer(void *)
+{
+    int server = -1;
+    uint32_t ip = 0;
+    for (int i = 0; i < CONFIG_LWIP_SNTP_MAX_SERVERS; i++)
+    {
+        if (esp_sntp_getreachability(i) & 1)
+        {
+            const ip_addr_t *addr = esp_sntp_getserver(i);
+            server = i;
+            ip = (addr && IP_IS_V4(addr)) ? ip_2_ip4(addr)->addr : 0;
+            break;
+        }
+    }
+    portENTER_CRITICAL(&sntpMux);
+    sntpLastServer = server;
+    sntpLastServerIp = ip;
+    portEXIT_CRITICAL(&sntpMux);
+    ESP_LOGI(TAG, "SNTP synced with server %d (%d.%d.%d.%d)", server, (int)(ip & 0xff), (int)((ip >> 8) & 0xff),
+             (int)((ip >> 16) & 0xff), (int)(ip >> 24));
+}
 
 // 時刻を合わせた直後に呼ばれる。2回目以降(smooth_sync)はadjtime()を始めただけで時計はまだ動いていないので、
 // tvとの差がこの回に合わせる量になる
@@ -50,6 +78,7 @@ void onSntpSync(struct timeval *tv)
     sntpLastSyncMonoUs = esp_timer_get_time();
     sntpLastDeltaUs = delta;
     portEXIT_CRITICAL(&sntpMux);
+    sys_timeout(1, recordSntpServer, nullptr);
 }
 
 void onReconnectTimer(void *)
@@ -174,7 +203,18 @@ SntpStats wifiSntpStats()
     st.syncs = sntpSyncs;
     st.lastSyncMonoUs = sntpLastSyncMonoUs;
     st.lastDeltaUs = sntpLastDeltaUs;
+    st.lastServer = sntpLastServer;
+    const uint32_t ip = sntpLastServerIp;
     portEXIT_CRITICAL(&sntpMux);
+    if (ip)
+    {
+        snprintf(st.lastServerIp, sizeof(st.lastServerIp), "%d.%d.%d.%d", (int)(ip & 0xff), (int)((ip >> 8) & 0xff),
+                 (int)((ip >> 16) & 0xff), (int)(ip >> 24));
+    }
+    else
+    {
+        st.lastServerIp[0] = '\0';
+    }
     struct timeval pending = {};
     adjtime(nullptr, &pending);
     st.pendingUs = (int64_t)pending.tv_sec * 1000000 + pending.tv_usec;
