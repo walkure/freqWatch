@@ -574,5 +574,9 @@ size_t mqttUplinkQueueLength() {
 }
 
 uint32_t mqttUplinkUnhealthyMs() {
-  return nowMs() - lastHealthyMs;
+  // 先にlastHealthyMsを読む。逆だと、読む間に送信のタスク(別のコアで動く)がより新しい時刻を書き、
+  // 差が負になってuint32では約42億msになる(順調なのに再起動していた。12/28 19:58)
+  const uint32_t healthy = lastHealthyMs.load();
+  const int32_t elapsed = (int32_t)(nowMs() - healthy);
+  return elapsed > 0 ? (uint32_t)elapsed : 0;
 }
