@@ -42,6 +42,12 @@ int64_t sntpLastDeltaUs = 0;
 int sntpLastServer = -1;
 uint32_t sntpLastServerIp = 0; // ネットワークバイト順
 
+// 切れた記録。書くのはイベントのタスク、読むのは測定のタスク
+portMUX_TYPE disconnectMux = portMUX_INITIALIZER_UNLOCKED;
+uint32_t disconnectCount = 0;
+int disconnectReason = 0;
+int64_t disconnectEpoch = 0;
+
 // 返事をしたサーバを記録する。lwIPのタスクで動く。lwIPはsync_cbを呼んだ後で、返事をしたサーバの
 // reachabilityの最下位ビットを立てるので、onSntpSyncからは1ms後に呼んでその印を読む
 void recordSntpServer(void *)
@@ -95,6 +101,15 @@ void onEvent(void *, esp_event_base_t base, int32_t id, void *data)
     else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED)
     {
         const auto *ev = static_cast<wifi_event_sta_disconnected_t *>(data);
+        if (connected) // IPを持っていた状態から切れたときだけ記録する(つなぎ直しの失敗は理由が変わるので数えない)
+        {
+            const time_t now = time(nullptr);
+            portENTER_CRITICAL(&disconnectMux);
+            disconnectCount++;
+            disconnectReason = ev->reason;
+            disconnectEpoch = now > 1700000000 ? (int64_t)now : 0;
+            portEXIT_CRITICAL(&disconnectMux);
+        }
         connected = false;
         ipAddr = 0;
         ESP_LOGW(TAG, "disconnected (reason=%d), reconnecting", ev->reason);
@@ -194,6 +209,17 @@ int wifiRssi()
         return 0;
     }
     return ap.rssi;
+}
+
+WifiDisconnectStats wifiDisconnectStats()
+{
+    WifiDisconnectStats d;
+    portENTER_CRITICAL(&disconnectMux);
+    d.count = disconnectCount;
+    d.reason = disconnectReason;
+    d.epoch = disconnectEpoch;
+    portEXIT_CRITICAL(&disconnectMux);
+    return d;
 }
 
 SntpStats wifiSntpStats()

@@ -59,12 +59,13 @@ ESP8266ファームと同じサブトピックに送ります。ただし中身�
 - `no_zerocross_signal`の`detail`は常に0で、ESP8266の`sc`・`th`などの判定値は付きません。
 
 - error: `<topic>/error`、QoS1・retain=false。最後のエッジから1.5秒以上空いている間、毎秒`{"t", "type": "no_zerocross_signal", "detail": 0}`を送ります。
+  - Wi-Fiが切れてつなぎ直したら、1回`{"t", "type": "wifi_disconnect", "detail": 切れた理由, "at": 切れた時刻, "n": 切れた回数}`を送ります。`detail`はESP-IDFの`wifi_err_reason_t`の番号(8: 自分から切った、200: ビーコンが届かない、など)、`at`はepoch秒(時刻が合う前なら0)です。送る前に次が切れたら、新しい方だけを送ります(`no_zerocross_signal`とも同じ枠を使うので、重なると片方が落ちます。`wdisn`で数は分かります)。
 - status: `<topic>/status`、QoS1・retain=true。毎分23秒(とNTPで時刻が合った最初の秒)に送ります。
   - `t`、`up`(起動からの秒)、`esprst`(ESP32自身のリセットの理由: `poweron`・`sw`・`panic`・`task_wdt`・`brownout`など)、`rssi`(dBm)、`heap`・`heapmin`(空きヒープの今の値と最小値、バイト)
   - 入力: `edges`(採ったエッジ)、`rej`(13ms未満で捨てたエッジ)、`segs`(区間を始めた回数)、`eovf`(リングバッファが一杯で捨てたエッジ)、`nosigs`(信号が無かった秒)
   - 区切り: `wout`(出した秒)、`wnob`(区切りにできるエッジが無かった秒)、`wseg`(前の区切りと区間が違った秒)、`wtail`・`whead`(区切りのエッジが区間の最後・最初だった秒)、`wedge`(区切り間の長さが周期の数と合わなかった秒)、`wfitd`(当てはめで外したエッジ)、`wfitx`(外しきれず当てはめをあきらめた区切り)、`witpx`(補間した窓の長さが1秒から外れた秒)、`woffr`(時刻の対応づけをやり直した回数)、`wtrim`(溜めきれずに捨てたエッジ)、`wrst`(時計が飛んで区切り直した回数)
   - SNTP: `ntpsyn`(合わせた回数)、`ntpa`(最後に合わせてからの秒、まだなら−1)、`ntpofs`(最後に合わせたときの、サーバの時刻−自分の時計、µs。初回は約0)、`ntppend`(`adjtime()`でまだ合わせ終わっていない量、µs)、`ntpsv`(最後に返事をしたNTPサーバの番号。`ntp.jst.mfeed.ad.jp`・`ntp.nict.jp`・`time.google.com`の順に0・1・2、まだなら−1)、`ntpip`(そのサーバのアドレス、まだなら空)
-  - `mq`(送信待ちの件数)、`wcon`(Wi-FiでIPを取った回数)、`stit`・`smqtt`・`supl`・`smain`(lwIP・esp-mqtt・uplink・測定の各タスクのスタックの残りの最小値、バイト)
+  - `mq`(送信待ちの件数)、`wcon`(Wi-FiでIPを取った回数)、`wdisn`・`wdisr`・`wdist`(つながっていたWi-Fiが切れた回数、最後に切れた理由(`wifi_err_reason_t`)、その時刻(epoch秒)。まだなら0。つなぎ直しの試行の失敗は数えない)、`stit`・`smqtt`・`supl`・`smain`(lwIP・esp-mqtt・uplink・測定の各タスクのスタックの残りの最小値、バイト)
   - 回数の項目は起動からの累計です(再接続では0に戻りません)。増え方を見てください。
 
 測定値の性質(水晶の誤差、1秒ごとのノイズ、Arduino版の窓のずれ)と、他の基板と比べるときの注意は[MEASUREMENT_NOTES.md](MEASUREMENT_NOTES.md)にまとめています。

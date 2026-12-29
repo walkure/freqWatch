@@ -28,3 +28,11 @@ struct SntpStats {
   char lastServerIp[16];  // そのサーバのアドレス("a.b.c.d"。まだなら空)
 };
 SntpStats wifiSntpStats();
+
+// つながっていたWi-Fiが切れた記録(statusトピック・errorトピック用)。つなぎ直しの試行中の失敗は数えない
+struct WifiDisconnectStats {
+  uint32_t count; // つながっていた状態から切れた回数
+  int reason;     // 最後に切れたときの理由(wifi_err_reason_t。まだなら0)
+  int64_t epoch;  // そのときの実時刻(epoch秒。まだ・時刻が合う前なら0)
+};
+WifiDisconnectStats wifiDisconnectStats();

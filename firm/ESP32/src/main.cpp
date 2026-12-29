@@ -130,6 +130,7 @@ void sendStatus(time_t now)
     const EdgeWindowStats &w = windower->stats();
     const CaptureStats c = captureStats();
     const SntpStats s = wifiSntpStats();
+    const WifiDisconnectStats d = wifiDisconnectStats();
     const int64_t mono = esp_timer_get_time();
     const long long ntpAge = s.syncs ? (long long)((mono - s.lastSyncMonoUs) / 1000000) : -1;
     char json[768];
@@ -138,7 +139,7 @@ void sendStatus(time_t now)
                        "\"edges\":%lu,\"rej\":%lu,\"segs\":%lu,\"eovf\":%lu,\"nosigs\":%lu,"
                        "\"wout\":%lu,\"wnob\":%lu,\"wseg\":%lu,\"wtail\":%lu,\"whead\":%lu,\"wedge\":%lu,"
                        "\"wfitd\":%lu,\"wfitx\":%lu,\"witpx\":%lu,\"woffr\":%lu,\"wtrim\":%lu,\"wrst\":%lu,"
-                       "\"ntpsyn\":%lu,\"ntpa\":%lld,\"ntpofs\":%lld,\"ntppend\":%lld,\"ntpsv\":%d,\"ntpip\":\"%s\",\"mq\":%u,\"wcon\":%lu",
+                       "\"ntpsyn\":%lu,\"ntpa\":%lld,\"ntpofs\":%lld,\"ntppend\":%lld,\"ntpsv\":%d,\"ntpip\":\"%s\",\"mq\":%u,\"wcon\":%lu,\"wdisn\":%lu,\"wdisr\":%d,\"wdist\":%lld",
                        (long long)now, (long long)(mono / 1000000), resetReasonName(esp_reset_reason()), wifiRssi(),
                        (unsigned long)esp_get_free_heap_size(), (unsigned long)esp_get_minimum_free_heap_size(),
                        (unsigned long)c.accepted, (unsigned long)c.rejected, (unsigned long)c.segments,
@@ -149,7 +150,8 @@ void sendStatus(time_t now)
                        (unsigned long)w.offsetReset, (unsigned long)w.trimmed, (unsigned long)w.restarts,
                        (unsigned long)s.syncs, ntpAge, (long long)s.lastDeltaUs, (long long)s.pendingUs,
                        s.lastServer, s.lastServerIp,
-                       (unsigned)mqttUplinkQueueLength(), (unsigned long)wifiGotIpCount());
+                       (unsigned)mqttUplinkQueueLength(), (unsigned long)wifiGotIpCount(),
+                       (unsigned long)d.count, d.reason, (long long)d.epoch);
     for (size_t i = 0; i < STACK_TASK_COUNT && len > 0 && (size_t)len < sizeof(json); i++)
     {
         len += snprintf(json + len, sizeof(json) - len, ",\"%s\":%u", STACK_KEYS[i], stackFree(STACK_TASKS[i]));
@@ -191,6 +193,22 @@ void onTick(time_t now)
         printLine(0, "NO VALUE");
     }
     showLinkState();
+
+    // Wi-Fiが切れていたら、つなぎ直した後でerrorトピックに1回送る(UARTを見ていなくても理由が分かるように)
+    static uint32_t reportedDisconnects = 0;
+    if (epochValid(now) && wifiConnected())
+    {
+        const WifiDisconnectStats d = wifiDisconnectStats();
+        if (d.count != reportedDisconnects)
+        {
+            reportedDisconnects = d.count;
+            char json[128];
+            snprintf(json, sizeof(json), "{\"t\":%lld,\"type\":\"wifi_disconnect\",\"detail\":%d,\"at\":%lld,\"n\":%lu}",
+                     (long long)now, d.reason, (long long)d.epoch, (unsigned long)d.count);
+            mqttUplinkPushError(json);
+            printf("error %s\n", json);
+        }
+    }
 
     if (epochValid(now))
     {
