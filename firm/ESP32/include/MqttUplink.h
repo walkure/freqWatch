@@ -38,6 +38,10 @@ void mqttUplinkPushStatus(const char *json);
 // (エラーの状態が続く間は毎秒呼ばれるので、取りこぼしても次の秒に送られる。ESP8266と同じ)
 void mqttUplinkPushError(const char *json);
 
+// 前の回のログ(BootLog)を、power/freq-bootlog/<機器ID>/0〜7にretainで分けて送る。1回だけ呼ぶ。
+// dataは送り終わるまで書き換えない。headerは各部分の1行目に付ける(起動の時刻・リセットの理由など)
+void mqttUplinkPushBootlog(const char *header, const char *data, size_t len);
+
 // 送信待ちの件数(LCD表示用)
 size_t mqttUplinkQueueLength();
 

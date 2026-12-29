@@ -12,6 +12,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include <BootLog.h>
 #include <EdgeWindower.h>
 #include <MetricsServer.h>
 #include <MqttUplink.h>
@@ -165,6 +166,10 @@ void sendStatus(time_t now)
     json[len] = '\0';
     mqttUplinkPushStatus(json);
     printf("status %s\n", json);
+    // 再起動の前の様子が分かるように、前の回のログ(BootLog)に毎分の短い記録を残す
+    bootLogMark("M %lld up=%lld q=%u wcon=%lu wdisn=%lu rssi=%d heap=%lu", (long long)now, (long long)(mono / 1000000),
+                (unsigned)mqttUplinkQueueLength(), (unsigned long)wifiGotIpCount(), (unsigned long)d.count, wifiRssi(),
+                (unsigned long)esp_get_free_heap_size());
 }
 
 // 実時刻の秒が変わるたびに1回
@@ -193,6 +198,23 @@ void onTick(time_t now)
         printLine(0, "NO VALUE");
     }
     showLinkState();
+
+    // 前の回のログがあれば、時刻が合ってから1回だけ送る(各部分の1行目に、この回の起動の時刻とリセットの理由を付ける)
+    static bool bootlogPushed = false;
+    if (!bootlogPushed && epochValid(now))
+    {
+        bootlogPushed = true;
+        size_t len;
+        const char *log = bootLogPrevious(&len);
+        if (len > 0)
+        {
+            char header[96];
+            snprintf(header, sizeof(header), "boot=%lld esprst=%s sent=%lld",
+                     (long long)now - (long long)(esp_timer_get_time() / 1000000), resetReasonName(esp_reset_reason()),
+                     (long long)now);
+            mqttUplinkPushBootlog(header, log, len);
+        }
+    }
 
     // Wi-Fiが切れていたら、つなぎ直した後でerrorトピックに1回送る(UARTを見ていなくても理由が分かるように)
     static uint32_t reportedDisconnects = 0;
@@ -245,6 +267,7 @@ void onTick(time_t now)
 
 extern "C" void app_main(void)
 {
+    bootLogStart(); // ESP_LOGより先に
     AQMI2CLCD.setup();
     printLine(0, "starting");
 

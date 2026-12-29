@@ -27,7 +27,17 @@ uint32_t nowMs() {
   return (uint32_t)(esp_timer_get_time() / 1000);
 }
 
-std::string mqttTopic, statusTopic, errorTopic;
+std::string mqttTopic, statusTopic, errorTopic, bootlogTopic;
+
+// 前の回のログ(BootLog)。<bootlogTopic>/0〜/7にretainで分けて送る。受け手(receiver)はmqtt_topic_prefixの下
+// (power/freq/#)を購読し、知らないサブトピックはログに文句を出すので、その外(power/freq-bootlog/<機器ID>)に送る
+constexpr size_t BOOTLOG_PARTS = 8;
+constexpr size_t BOOTLOG_PART_BYTES = 640; // esp-mqttの送信バッファ(1024バイト)に収める
+std::atomic<bool> bootlogReady{false};
+const char *bootlogData = nullptr;
+size_t bootlogLen = 0;
+char bootlogHeader[96];
+size_t bootlogNextPart = 0;
 
 // 電波を出してよい、実時刻の秒の中の範囲(µs)。区切りの当てはめに使うエッジ(秒の変わり目の前後0.2秒)を避ける。
 // 値は秒Nの区切りが決まる+0.22秒過ぎに積まれるので、その直後から送れるようにしてある
@@ -335,6 +345,11 @@ void setupMqtt() {
   mqttTopic = std::string(mqtt_topic_prefix) + device_id; // 例: power/freq/kyoto-esp32
   statusTopic = mqttTopic + "/status";
   errorTopic = mqttTopic + "/error";
+  std::string base(mqtt_topic_prefix);
+  if (!base.empty() && base.back() == '/') {
+    base.pop_back();
+  }
+  bootlogTopic = base + "-bootlog/" + device_id; // 例: power/freq-bootlog/kyoto-esp32
 
   esp_mqtt_client_config_t config = {};
   config.broker.address.uri = uri.c_str();
@@ -357,6 +372,35 @@ void forceMqttReconnect() {
   if (mqttStarted && mqttConnected) {
     esp_mqtt_client_disconnect(mqttClient);
   }
+}
+
+// 前の回のログを、まだ送っていない部分から積む。使わない番号は空のretainで消す(前の回より短いとき)。
+// 積めなければ次の周期で続きから
+void sendBootlogParts() {
+  if (!bootlogReady.load()) {
+    return;
+  }
+  const size_t parts = (bootlogLen + BOOTLOG_PART_BYTES - 1) / BOOTLOG_PART_BYTES;
+  static char payload[sizeof(bootlogHeader) + BOOTLOG_PART_BYTES + 32];
+  while (bootlogNextPart < BOOTLOG_PARTS) {
+    const size_t i = bootlogNextPart;
+    int len = 0;
+    if (i < parts) {
+      const size_t off = i * BOOTLOG_PART_BYTES;
+      const size_t n = (bootlogLen - off) < BOOTLOG_PART_BYTES ? (bootlogLen - off) : BOOTLOG_PART_BYTES;
+      len = snprintf(payload, sizeof(payload), "# part %u/%u %s\n", (unsigned)(i + 1), (unsigned)parts, bootlogHeader);
+      memcpy(payload + len, bootlogData + off, n);
+      len += (int)n;
+    } else {
+      payload[0] = '\0'; // esp-mqttは長さ0ならstrlen()で測る
+    }
+    const std::string topic = bootlogTopic + "/" + std::to_string(i);
+    if (esp_mqtt_client_enqueue(mqttClient, topic.c_str(), payload, len, 1, 1, true) < 0) {
+      return;
+    }
+    bootlogNextPart++;
+  }
+  bootlogReady = false;
 }
 
 // 送信待ちのstatus/errorを1件積む(QoS1)。積めたら送信待ちを消す
@@ -467,6 +511,7 @@ void drainSampleQueue() {
   // errorとstatusは値の後に送る。積めなければ次の周期で再試行する
   sendPendingAux(errorTopic, pendingError, sizeof(pendingError), &errorPending, false);
   sendPendingAux(statusTopic, pendingStatus, sizeof(pendingStatus), &statusPending, true);
+  sendBootlogParts();
 }
 
 void uplinkLoopOnce() {
@@ -553,6 +598,17 @@ void mqttUplinkPushStatus(const char *json) {
   strlcpy(pendingStatus, json, sizeof(pendingStatus));
   statusPending = true;
   portEXIT_CRITICAL(&stateMux);
+}
+
+void mqttUplinkPushBootlog(const char *header, const char *data, size_t len) {
+  if (len == 0 || bootlogReady.load()) {
+    return;
+  }
+  strlcpy(bootlogHeader, header, sizeof(bootlogHeader));
+  bootlogData = data;
+  bootlogLen = len;
+  bootlogNextPart = 0;
+  bootlogReady = true;
 }
 
 void mqttUplinkPushError(const char *json) {
