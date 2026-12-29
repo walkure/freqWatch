@@ -17,7 +17,7 @@ const failoverAfter = 10
 // emittedWindow is how far back from the newest recorded t a place remembers
 // which seconds it has already recorded, to drop a second device's copy of
 // the same second (and QoS1 redeliveries). The ESP8266 backlog is at most
-// 300 s, so an hour is plenty.
+// 1200 s (300 s until 2026-12-29), so an hour is plenty.
 const emittedWindow = 3600
 
 // maxHeld bounds the readings a device may have waiting for a decision.

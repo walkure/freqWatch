@@ -87,6 +87,22 @@ bool pingRetryPending = false;  // 再試行を待っている
 uint32_t pingRetryAtMs = 0;     // 1回目の失敗を処理した時刻
 uint32_t pingRetries = 0;       // status pgr: 1回目が失敗して打ち直した回数
 uint32_t pingDrops = 0;         // status pgx: 再試行も失敗してMQTTを切った回数
+
+// MQTTの切断を、誰が切ったかで分けて数える(status mqo/mqw/mqf/mqr、DEVLOG.md 15.8節)。
+// AsyncMqttClientが渡す理由は、ネットワーク由来ならどれもTCP_DISCONNECTED(0)で区別できない
+// (受信タイムアウト・PINGRESP切れ・ブローカー側から閉じた・こちらのdisconnect(true)がすべて0)。
+// こちらで切るときは直前に印を付け、切断のコールバック(close(true)の中から同期で呼ばれる)で見る。
+bool mqttEstablished = false;       // CONNACKを受けてから切れるまで真
+bool mqttDropByPing = false;        // pingの見張りが今切ろうとしている(切断のコールバックで見る)
+bool wifiLostSinceMqttConnect = false; // MQTTがつながってから、WiFiが切れた・WireGuardをつなぎ直した
+uint32_t mqttDropOther = 0;   // status mqo: つながっていたMQTTが、こちらが切ったのでもWiFiでもなく切れた回数
+                              //   (受信タイムアウト・PINGRESP切れ・ブローカー側から閉じた。pingの見張りの分はpgx)
+uint32_t mqttDropWifi = 0;    // status mqw: つながっていたMQTTが、WiFiの切断・WireGuardのつなぎ直しの後に切れた回数
+uint32_t mqttConnectFails = 0; // status mqf: 接続を始めたがCONNACKまで行かずに終わった回数(固まったのを切った分も)
+uint32_t mqttRefused = 0;     // status mqr: ライブラリの理由が0以外だった回数(ブローカーが断った・メモリ不足など)
+
+uint32_t heapMin = UINT32_MAX; // status hmin: 起動してからの空きヒープの最小値(mqttUplinkLoop()ごとに見る)
+
 // pingは実時刻の毎分7秒・37秒に打つ。statusのpublish(main.cppのload()、毎分23秒)と14〜16秒ずらし、
 // 電流を引く通信が同じ秒に重ならないようにする。以前は30秒のTickerでWiFi接続時刻が起点だったため、
 // 起動ごとに秒が変わり、statusと重なることがあった(DEVLOG.md 10.1・10.3節)。
@@ -128,10 +144,16 @@ uint32_t lastStageCheckMs = 0;
 constexpr uint32_t STAGE_CHECK_INTERVAL_MS = 1000;
 
 struct SampleQueue {
-  static constexpr size_t CAPACITY = 300; // 1Hzでおよそ5分ぶん
+  // 1Hzで20分ぶん(1件8バイト、9.6KB)。【2026-12-29】300件(5分)から伸ばした。朝に無線・APが詰まって
+  // MQTTが数分続けて切れることがあり(DEVLOG.md 15.9節)、5分を超えると欠ける。空きヒープは本番で約25KB
+  // あったので、増やす4.8KBを引いても約20KB残る(ESPr Developerで一晩問題なかった水準)。それ以上伸ばす
+  // なら、statusのhminで本番の空きの最小値を見てから決める
+  static constexpr size_t CAPACITY = 1200;
   // freqX10000は固定小数点(周波数×10000の整数)。float変換による表現誤差を持ち込まないため、
-  // CH32V003から来た値をそのまま(FreqLink.hのfreqLinkReadFixedPoint())保持する
-  struct Entry { uint32_t freqX10000; time_t ts; };
+  // CH32V003から来た値をそのまま(FreqLink.hのfreqLinkReadFixedPoint())保持する。
+  // tsはtime_t(64ビット)だと詰め物込みで1件16バイトになるので、32ビットで持つ(2106年まで足りる。
+  // NTP同期前の仮タイムスタンプ=起動からの秒もそのまま入る)
+  struct Entry { uint32_t freqX10000; uint32_t ts; };
   Entry buf[CAPACITY];
   size_t head = 0, len = 0;
   // 満杯なら最古の1件を捨ててtrueを返す
@@ -225,12 +247,27 @@ void connectToMqtt() {
 
 void onMqttConnect(bool sessionPresent) {
   mqttConnecting = false;
+  mqttEstablished = true;
+  wifiLostSinceMqttConnect = false;
   Serial.print(F("MQTT connected. sessionPresent="));
   Serial.println(sessionPresent);
 }
 
 void onMqttDisconnect(AsyncMqttClientDisconnectReason reason) {
   mqttConnecting = false;
+  if ((uint8_t)reason != 0) {
+    mqttRefused++;
+  }
+  if (!mqttEstablished) {
+    mqttConnectFails++;
+  } else if (mqttDropByPing) {
+    // pgxで数えている
+  } else if (wifiLostSinceMqttConnect || !WiFi.isConnected()) {
+    mqttDropWifi++;
+  } else {
+    mqttDropOther++;
+  }
+  mqttEstablished = false;
   Serial.print(F("MQTT disconnected. reason="));
   Serial.println((uint8_t)reason);
   if (WiFi.isConnected() && peerUp()) {
@@ -317,10 +354,12 @@ void mqttUplinkSetup() {
 void mqttUplinkOnWifiGotIP() {
   stopPing(); // WireGuardをつなぎ直すので、ピアが上がるまで止める
   doWifiReconnect = true;
+  wifiLostSinceMqttConnect = true;
 }
 
 void mqttUplinkOnWifiDisconnected() {
   stopPing();
+  wifiLostSinceMqttConnect = true;
 }
 
 // 実時刻の毎分PING_PHASE_SEC秒・+30秒にdoPingを立てる。loop()が止まって枠の秒を飛ばしても、
@@ -345,6 +384,13 @@ static void schedulePing() {
 }
 
 void mqttUplinkLoop() {
+  // 空きヒープの最小値。ESP.getFreeHeap()はumm_mallocの数え値を読むだけで軽い。loop()の合間(非同期の
+  // TCP処理の中)だけの落ち込みは拾えないが、溜めた分の送信・つなぎ直しの後の状態は見える
+  uint32_t heapNow = ESP.getFreeHeap();
+  if (heapNow < heapMin) {
+    heapMin = heapNow;
+  }
+
   if (doWifiReconnect) {
     doWifiReconnect = false;
     // WireGuardの接続処理自体はここ(loop()内)で行う。WiFiEventHandlerの中で行うとSoft WDTで
@@ -397,7 +443,9 @@ void mqttUplinkLoop() {
       Serial.println(F("ping failed twice, reconnecting MQTT and WireGuard"));
       // グレースフルなdisconnect()は死んだトンネル越しにACKを待ち続け、_stateがDISCONNECTEDに戻らないまま
       // 以降の再接続が永久にブロックされるため、force=trueで即座に状態をリセットする
+      mqttDropByPing = true;
       mqttClient.disconnect(true);
+      mqttDropByPing = false;
       esp_wireguard_force_handshake(&ctx);
     }
   }
@@ -442,7 +490,7 @@ size_t mqttUplinkQueueLength() {
 }
 
 void mqttUplinkPush(uint32_t freqX10000, time_t ts) {
-  if (sampleQueue.push({freqX10000, ts})) {
+  if (sampleQueue.push({freqX10000, (uint32_t)ts})) {
     // 満杯で最古の1件(=PUBACK待ちの先頭かもしれない)を捨てたので、対応関係を1つずらす
     dropInflightHead();
   }
@@ -463,7 +511,7 @@ void mqttUplinkResolveProvisional(int64_t offsetUs, time_t now) {
     if (epochValid(e.ts)) {
       continue;
     }
-    e.ts = provisionalToRealSec(e.ts, offsetUs);
+    e.ts = (uint32_t)provisionalToRealSec(e.ts, offsetUs);
     converted++;
   }
   // 観測は同期より前なのでb<同期時刻<now+1、四捨五入してもnow+1を超えることは本来無いが、念のため
@@ -530,7 +578,7 @@ bool mqttUplinkPushCh32vBoot(time_t seenAt, uint32_t clockHz, uint32_t icf, uint
 }
 
 void mqttUplinkPushStatus(const MqttUplinkStatus &st) {
-  StaticJsonDocument<768> doc; // 41項目。ESP8266では1項目16バイト(キーと文字列はポインタで持つ)
+  StaticJsonDocument<896> doc; // 48項目。ESP8266では1項目16バイト(キーと文字列はポインタで持つ)
   doc["t"] = (uint32_t)time(nullptr);
   doc["up"] = st.uptimeSec;
   doc["frames"] = st.frames;
@@ -574,7 +622,14 @@ void mqttUplinkPushStatus(const MqttUplinkStatus &st) {
   doc["ntpw"] = st.ntpNetSuspect;
   doc["pgr"] = pingRetries;
   doc["pgx"] = pingDrops;
-  char payload[896]; // 全項目が10桁でも約790バイト
+  doc["mqo"] = mqttDropOther;
+  doc["mqw"] = mqttDropWifi;
+  doc["mqf"] = mqttConnectFails;
+  doc["mqr"] = mqttRefused;
+  doc["heap"] = ESP.getFreeHeap();
+  doc["hmin"] = heapMin;
+  doc["qlen"] = sampleQueue.len;
+  char payload[1024]; // 全項目が10桁でも約930バイト
   size_t len = serializeJson(doc, payload, sizeof(payload));
   mqttClient.publish(mqttStatusTopicStr.c_str(), 1, true, payload, len);
 }

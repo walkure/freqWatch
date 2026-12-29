@@ -38,7 +38,7 @@ void mqttUplinkPush(uint32_t freqX10000, time_t ts);
 // ままmqttUplinkPush()で積んでおき、同期を検知した最初のload()でこれを呼んで実時刻に付け替える。
 // offsetUsは「同期後の時刻[us] - micros64()」、nowは同期後最初の観測の秒。仮タイムスタンプの件は
 // 付け替えが済むまで送信しない。ESP8266がAP停止中に再起動した場合などに、時刻が取れるまでの観測を
-// 失わずに済む(キュー容量の約5分まで)。
+// 失わずに済む(キュー容量の約20分まで。2026-12-29までは約5分)。
 void mqttUplinkResolveProvisional(int64_t offsetUs, time_t now);
 
 // 仮タイムスタンプ(起動からの経過秒)を実時刻の秒へ変換する。四捨五入する理由は
@@ -121,4 +121,7 @@ struct MqttUplinkStatus {
 // 最新の状態が分かるように)。未接続なら何もしない(次の周期で最新値を送る)。
 // 構造体の値に加えて、MqttUplink.cpp自身が数えているpingの累計を載せる:
 // pgr = 1回目のpingが失敗して打ち直した回数、pgx = 打ち直しも失敗してMQTTを切った回数。
+// MQTTの切断の累計も載せる(MqttUplink.cppのmqttDropOtherなど): mqo = ping・WiFi以外で切れた、
+// mqw = WiFiの切断・WireGuardのつなぎ直しの後に切れた、mqf = つながらずに終わった、mqr = 理由が0以外。
+// heap = 今の空きヒープ、hmin = 起動してからの空きヒープの最小値、qlen = 待ち行列に溜まっている数。
 void mqttUplinkPushStatus(const MqttUplinkStatus &st);
