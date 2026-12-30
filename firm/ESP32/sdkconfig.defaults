@@ -15,6 +15,11 @@ CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
 # 既定のパーティション表(アプリ1MB)には入りきらないので、アプリ1.5MBのものにする
 CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
 
+# パニックのときのコアダンプ(ELF)をフラッシュのcoredumpパーティション(64KB)に書く。UARTのログが届かなくても、
+# 次に起動したときに落ちた場所を読んでMQTTで送れる(BootLog)。パーティション表はアプリ1.5MB+coredumpのものになる
+CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
+CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF=y
+
 # MQTTは平文TCP(WireGuardで暗号化済み)しか使わないので、TLS・WebSocketの経路を外す
 CONFIG_MQTT_TRANSPORT_SSL=n
 CONFIG_MQTT_TRANSPORT_WEBSOCKET=n

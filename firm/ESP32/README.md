@@ -12,6 +12,7 @@ pio run -e esp32dev -t upload --upload-port COMx
 pio device monitor -p COMx -b 115200
 ```
 
+- パーティション表はアプリ1.5MB+コアダンプ64KB(`partitions_singleapp_large_coredump.csv`)です。`pio run -t upload`はパーティション表も書きます。esptoolで直接書くときも`0x8000`に`partitions.bin`を書いてください。
 - sdkconfigを変えるときは`sdkconfig.defaults`に書きます。生成される`sdkconfig.esp32dev`はgitに入れていません(`sdkconfig.defaults`を変えたら消してから作り直してください)。
 - mDNSはESP-IDFのコンポーネントマネージャーで取ります(`src/idf_component.yml`、版は`dependencies.lock`)。
 - esptoolが`No module named 'intelhex'`で止まったら、PlatformIOのPython環境に入れてください(`~/.platformio/penv/Scripts/python -m pip install intelhex`)。
@@ -73,7 +74,7 @@ ESP8266ファームと同じサブトピックに送ります。ただし中身�
 UARTをつないでいなくても再起動の前の様子が分かるように、ESP_LOGの出力と毎分の短い記録(`M <t> up= q= wcon= wdisn= rssi= heap=`)を、リセットしても消えないRTCのメモリに4KBぶん残しています。起動して時刻が合ったら、前の回の分を`power/freq-bootlog/<機器ID>/0`〜`/7`にretain・QoS1で分けて送ります(各部分の1行目は`# part i/n boot=<起動のepoch秒> esprst=<この回のリセットの理由> sent=<送ったepoch秒>`。使わない番号は空にします)。受け手が購読する`power/freq/#`の外に置いたのは、受け手が知らないサブトピックをログに文句として出すためです。
 
 - 残るのは、ファーム自身の再起動(`esp_restart()`、パニック、ウォッチドッグ)のときだけです。電源の入れ直しとENからのリセット(書き込み後の自動リセットを含む)では消え、何も送りません(retainの前の分が残ります)。
-- パニックの表示はESP_LOGを通らないので残りません。理由は`esprst`で分かります。
+- パニックの表示はESP_LOGを通らないので残りません。代わりに、パニックのときESP-IDFがフラッシュの`coredump`パーティション(64KB)に書くコアダンプを次の起動で読み、`PANIC task=<タスク> pc=<PC> cause=<例外の番号> vaddr=<番地> elf=<elfのSHA256の先頭> bt=<バックトレース>`の1行を前の回のログの先頭に付けます(読んだらコアダンプは消します)。バックトレースは、そのときのビルドの`.pio/build/esp32dev/firmware.elf`で`xtensa-esp32-elf-addr2line -pfiaC -e firmware.elf <アドレス>`にかけると関数と行が分かります。
 - 中身はUARTのログと同じなので、Wi-Fiの接続先の名前などが含まれます。
 
 測定値の性質(水晶の誤差、1秒ごとのノイズ、Arduino版の窓のずれ)と、他の基板と比べるときの注意は[MEASUREMENT_NOTES.md](MEASUREMENT_NOTES.md)にまとめています。
