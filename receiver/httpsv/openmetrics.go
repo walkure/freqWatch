@@ -27,7 +27,7 @@ type openmetriucsHandler struct {
 }
 
 // defaultAverageWindow is the mode=average window unless ?window=<seconds>
-// says otherwise; it matches the default METRIC_BUFFER (600 samples).
+// says otherwise; it fits in the default METRIC_BUFFER (3600 samples).
 const defaultAverageWindow = 10 * time.Minute
 
 func NewOpenMetricsHandler(db *databin.DataBin) *openmetriucsHandler {
