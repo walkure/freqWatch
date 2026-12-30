@@ -42,8 +42,10 @@ type Server struct {
 	listener   net.Listener
 	sub        *mqttrecv.Subscriber
 	notifier   *notificatorHandler
+	metricBin  *databin.DataBin
 	stopCheck  chan struct{}
 	stopOnce   sync.Once
+	disconnect sync.Once
 }
 
 // NewServer builds the handlers, starts the MQTT subscriber, and binds
@@ -116,6 +118,7 @@ func NewServer(cfg Config) (*Server, error) {
 		listener:   ln,
 		sub:        sub,
 		notifier:   notifier,
+		metricBin:  cfg.MetricBin,
 		stopCheck:  stopCheck,
 	}, nil
 }
@@ -156,14 +159,63 @@ func (s *Server) Serve() error {
 // http.Server.Shutdown does not track, since they are hijacked), and
 // gracefully shuts down the HTTP server.
 func (s *Server) Close(ctx context.Context) error {
-	s.stopOnce.Do(func() { close(s.stopCheck) })
-	s.sub.Disconnect()
+	s.stopIngest()
 	s.notifier.Close()
 	return s.httpServer.Shutdown(ctx)
 }
 
-// shutdownTimeout bounds the graceful shutdown on SIGINT/SIGTERM. It stays
-// well under systemd's default TimeoutStopSec (90 s).
+// stopIngest stops the source checks and disconnects from MQTT (once). The
+// checks go first: with nothing arriving any more they would report every
+// place's primary as silent.
+func (s *Server) stopIngest() {
+	s.stopOnce.Do(func() { close(s.stopCheck) })
+	s.disconnect.Do(s.sub.Disconnect)
+}
+
+// Drain stops taking readings and waits, still serving HTTP, until a flush
+// scrape of /metrics has collected everything buffered (or ctx ends), so a
+// restart loses nothing from long-term storage. After the MQTT DISCONNECT
+// the broker keeps what arrives in the persistent session (CleanSession is
+// false) for the next start; without Drain, whatever had arrived since the
+// last scrape was gone with the process. Call Close afterwards. It returns
+// ctx's error if the wait ended first; the samples still buffered are lost.
+func (s *Server) Drain(ctx context.Context) error {
+	s.stopIngest()
+	tick := time.NewTicker(drainPoll)
+	defer tick.Stop()
+	for s.MetricsPending() > 0 {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
+		}
+	}
+	return nil
+}
+
+// drainPoll is how often Drain looks at the /metrics buffers.
+const drainPoll = 100 * time.Millisecond
+
+// MetricsPending returns how many samples the /metrics buffers hold, i.e.
+// have not been collected by a flush scrape yet.
+func (s *Server) MetricsPending() int {
+	n := 0
+	for _, place := range s.metricBin.ListRingBuffer() {
+		if drb := s.metricBin.LookupRingBuffer(place); drb != nil {
+			n += drb.Count()
+		}
+	}
+	return n
+}
+
+// defaultDrainTimeout bounds Drain on SIGINT/SIGTERM unless SHUTDOWN_DRAIN
+// says otherwise: two of production's 15 s scrape intervals. Without a flush
+// scraper the buffers never empty, so shutdown always takes this long.
+const defaultDrainTimeout = 30 * time.Second
+
+// shutdownTimeout bounds the graceful shutdown on SIGINT/SIGTERM, after
+// Drain. Drain plus this stays well under systemd's default TimeoutStopSec
+// (90 s).
 const shutdownTimeout = 5 * time.Second
 
 // StartHttpServer reads configuration from environment variables and runs
@@ -172,6 +224,10 @@ const shutdownTimeout = 5 * time.Second
 // (log.Fatal/Fatalf) on misconfiguration or an unexpected server error.
 func StartHttpServer() {
 	cfg := configFromEnv()
+	drainTimeout, err := drainTimeoutFromEnv()
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	srv, err := NewServer(cfg)
 	if err != nil {
@@ -190,6 +246,17 @@ func StartHttpServer() {
 		log.Fatalf("http server error: %v\n", err)
 	case <-ctx.Done():
 		stop() // a second signal kills the process immediately
+	}
+
+	if drainTimeout > 0 {
+		log.Printf("shutting down: disconnecting from MQTT, then waiting up to %s for a flush scrape to collect the buffered samples (%d now)\n", drainTimeout, srv.MetricsPending())
+		drainCtx, cancel := context.WithTimeout(context.Background(), drainTimeout)
+		if err := srv.Drain(drainCtx); err != nil {
+			log.Printf("shutdown: %d samples were not scraped and are lost: %v\n", srv.MetricsPending(), err)
+		} else {
+			log.Println("shutdown: buffered samples scraped")
+		}
+		cancel()
 	}
 
 	log.Println("shutting down")
@@ -349,6 +416,21 @@ func listenerFromEnv(defaultListener string, defaultPort uint16) (string, error)
 // metricsPathFromEnv returns METRICS_PATH (default /metrics). It must be an
 // absolute path not taken by another endpoint; ServeMux would otherwise
 // panic at startup with a less helpful message.
+// drainTimeoutFromEnv reads SHUTDOWN_DRAIN: how many seconds shutdown waits
+// for a flush scrape to collect the buffered samples (see Server.Drain); 0
+// skips the wait.
+func drainTimeoutFromEnv() (time.Duration, error) {
+	v, ok := os.LookupEnv("SHUTDOWN_DRAIN")
+	if !ok {
+		return defaultDrainTimeout, nil
+	}
+	sec, err := strconv.Atoi(v)
+	if err != nil || sec < 0 {
+		return 0, fmt.Errorf("SHUTDOWN_DRAIN must be a non-negative number of seconds, got %q", v)
+	}
+	return time.Duration(sec) * time.Second, nil
+}
+
 func metricsPathFromEnv() (string, error) {
 	path := os.Getenv("METRICS_PATH")
 	if path == "" {

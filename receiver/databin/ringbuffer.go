@@ -160,3 +160,17 @@ func (f *DataRingBuffer) DropThrough(n uint64) {
 func (f *DataRingBuffer) Length() int {
 	return len(f.data)
 }
+
+// Count returns how many data the buffer holds now (at most Length()).
+func (f *DataRingBuffer) Count() int {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	switch {
+	case f.tail < 0:
+		return 0
+	case f.head < 0:
+		return f.tail + 1
+	default:
+		return len(f.data)
+	}
+}

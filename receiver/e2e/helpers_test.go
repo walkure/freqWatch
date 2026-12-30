@@ -107,6 +107,15 @@ func startTestBroker(t *testing.T) string {
 // an ephemeral loopback port and returns its "http://host:port" base URL.
 func startTestServer(t *testing.T, brokerURL string) string {
 	t.Helper()
+	_, base := newTestServer(t, brokerURL, "recv-"+safeID(t))
+	return base
+}
+
+// newTestServer is startTestServer with the MQTT client ID given (a second
+// server with the same ID takes over the first one's persistent session),
+// also returning the Server.
+func newTestServer(t *testing.T, brokerURL, clientID string) (*httpsv.Server, string) {
+	t.Helper()
 
 	cfg := httpsv.Config{
 		Listener:    "127.0.0.1:0",
@@ -115,7 +124,7 @@ func startTestServer(t *testing.T, brokerURL string) string {
 		MetricBin:   databin.NewDataBin(30),
 		MQTT: mqttrecv.Config{
 			Broker:      brokerURL,
-			ClientID:    "recv-" + safeID(t),
+			ClientID:    clientID,
 			TopicPrefix: topicPrefix,
 			Places:      testPlaces,
 			// See loopbackRetry.
@@ -147,7 +156,7 @@ func startTestServer(t *testing.T, brokerURL string) string {
 		}
 	})
 
-	return "http://" + srv.Addr()
+	return srv, "http://" + srv.Addr()
 }
 
 // newTestPublisher connects a plain MQTT client to brokerURL, standing in

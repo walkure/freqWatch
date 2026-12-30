@@ -1,7 +1,9 @@
 package httpsv
 
 import (
+	"os"
 	"testing"
+	"time"
 )
 
 func Test_listenerFromEnv(t *testing.T) {
@@ -87,6 +89,37 @@ func Test_metricsPathFromEnv(t *testing.T) {
 			}
 			if got != tt.want {
 				t.Errorf("metricsPathFromEnv() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func Test_drainTimeoutFromEnv(t *testing.T) {
+	t.Run("unset", func(t *testing.T) {
+		t.Setenv("SHUTDOWN_DRAIN", "x") // registers restoring it after the test
+		os.Unsetenv("SHUTDOWN_DRAIN")
+		got, err := drainTimeoutFromEnv()
+		if err != nil || got != defaultDrainTimeout {
+			t.Fatalf("got %v, %v; want %v", got, err, defaultDrainTimeout)
+		}
+	})
+	tests := []struct {
+		env     string
+		want    time.Duration
+		wantErr bool
+	}{
+		{"0", 0, false},
+		{"45", 45 * time.Second, false},
+		{"-1", 0, true},
+		{"10s", 0, true},
+		{"", 0, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.env, func(t *testing.T) {
+			t.Setenv("SHUTDOWN_DRAIN", tt.env)
+			got, err := drainTimeoutFromEnv()
+			if (err != nil) != tt.wantErr || got != tt.want {
+				t.Fatalf("got %v, %v; want %v, err=%v", got, err, tt.want, tt.wantErr)
 			}
 		})
 	}

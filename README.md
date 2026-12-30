@@ -15,6 +15,7 @@ receiverディレクトリに移動して ``` go build ```
 - METRICS_PATH: OpenMetrics Exporterのパス (default=`/metrics`)
 - DUMP_BUFFER: 初回表示時に送るデータポイント数(default=60*10)
 - METRIC_BUFFER: OpenMetrics Exporterで処理するデータポイント数(placeごと。default=60*60)。`flush`を使うときは、スクレイプ間隔の間に届く数より十分大きくしてください。障害明けにはESP8266が溜めていた最大1200件(約20分)をつなぎ直して数秒のうちに送ってくるほか、スクレイプする側が止まっている間の分も溜まります。溢れた分は古いものから上書きされ、保存されずに消えます
+- SHUTDOWN_DRAIN: 終了(SIGINT/SIGTERM)のときに、MQTTを切ってから`/metrics`の`flush`スクレイプが残りを持っていくのを待つ秒数 (default=`30`、`0`で待たない)。MQTTを先に切るので、待っている間に届く分はブローカーのセッションに溜まり、次の起動で受け取ります。これで再起動しても長期保存に欠けが出ません。`flush`でスクレイプしていないと毎回この秒数だけ待ちます。systemdの`TimeoutStopSec`(既定90秒)より十分短くしてください
 - MQTT_BROKER: 周波数情報を受け取るMQTTブローカーの接続先 (例:`tcp://10.x.x.x:1883`。WireGuardトンネル越しにしか到達できない前提) (必須)
 - MQTT_CLIENT_ID: MQTT接続時のclientId (default=`freq-go-receiver`)
 - MQTT_USERNAME / MQTT_PASSWORD: MQTT接続の認証情報(ブローカーが要求する場合のみ)

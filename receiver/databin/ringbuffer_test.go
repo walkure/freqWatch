@@ -151,3 +151,28 @@ func Test_DataRingBufferD(t *testing.T) {
 
 	wg.Wait()
 }
+
+func Test_DataRingBufferCount(t *testing.T) {
+	drb := NewDataRingBuffer(3)
+	if got := drb.Count(); got != 0 {
+		t.Fatalf("empty: Count() = %d, want 0", got)
+	}
+	for i, want := range []int{1, 2, 3, 3, 3} { // wraps after 3
+		drb.PushBack(&FreqDatum{Epoch: int64(i), Freq: 50})
+		if got := drb.Count(); got != want {
+			t.Fatalf("after %d pushes: Count() = %d, want %d", i+1, got, want)
+		}
+	}
+
+	_, pushed := drb.SnapshotOlder()
+	drb.PushBack(&FreqDatum{Epoch: 10, Freq: 50})
+	drb.DropThrough(pushed)
+	if got := drb.Count(); got != 1 {
+		t.Fatalf("after DropThrough with one later push: Count() = %d, want 1", got)
+	}
+	_, pushed = drb.SnapshotOlder()
+	drb.DropThrough(pushed)
+	if got := drb.Count(); got != 0 {
+		t.Fatalf("after dropping everything: Count() = %d, want 0", got)
+	}
+}
