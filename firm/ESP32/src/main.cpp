@@ -271,6 +271,13 @@ extern "C" void app_main(void)
     AQMI2CLCD.setup();
     printLine(0, "starting");
 
+    // 再起動(パニック・esp_restart())をまたいで引き継いだ時刻は捨てて、電源を入れたときと同じにする。
+    // 再起動の間はRTCの内部のRC発振器(誤差約1%)で数えるので、12/29は75分動いた後に38秒遅れて起動し、
+    // 時刻を正しいとみなして値を送り始め、最初の時刻合わせもadjtime()で40分かけて戻していた。
+    // 1970年にしておけば、時刻が合うまで値を送らず、最初の時刻合わせで時刻を書き換える
+    const struct timeval epochZero = {};
+    settimeofday(&epochZero, nullptr);
+
     wifiStart();
     mqttUplinkStart();
     metricsServerStart();
